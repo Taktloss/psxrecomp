@@ -1517,11 +1517,14 @@ bool resolve_self_limited_jump_table(
     int32_t lw_off = static_cast<int32_t>(static_cast<int16_t>(lw & 0xFFFFu));
     if (t_reg == 0u) return false;
 
-    // addu T, A, B
+    // addu T, A, B -- or add: some compilers form the slot address with the
+    // trapping form. Only the target set is taken from here; the add itself
+    // is still translated as written, so its overflow semantics are kept.
     auto addu_pc = nearest_def(t_reg, *lw_pc, 6u);
     if (!addu_pc.has_value()) return false;
     uint32_t au = *read(*addu_pc);
-    if (((au >> 26) & 0x3Fu) != 0u || (au & 0x3Fu) != 0x21u ||
+    if (((au >> 26) & 0x3Fu) != 0u ||
+        ((au & 0x3Fu) != 0x21u && (au & 0x3Fu) != 0x20u) ||
         ((au >> 6) & 0x1Fu) != 0u || ((au >> 11) & 0x1Fu) != t_reg) {
         return false;
     }

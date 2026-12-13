@@ -31,6 +31,8 @@ A second function (see build_exe) covers the sibling shape from the same
 decoder: an in-function pointer table indexed by a stored, unchecked byte
 offset (`lui/ori base; addu; lw; jr`, no sltiu/beq guard, no sll), whose
 extent resolve_self_limited_jump_table takes from the table's own layout.
+A third function forms the slot address with the trapping `add` instead of
+`addu` (seen in a PS1 title's renderer jump tables); it must resolve alike.
 
 Usage:  python test_computed_stride_jump_codegen.py [--recompiler <psxrecomp-game.exe>]
 """
@@ -86,6 +88,18 @@ def build_exe():
     body += [0x24020001, j_exit, 0x00000000]
     body += [0x24020002, j_exit, 0x00000000]
     body += [0x03E00008, 0x00000000]
+
+    # Third function @ 0x800100A4: the same table shape with `add` (funct 0x20):
+    #   lui t5,0x8001 ; ori t5,t5,0x00C0 ; add t5,a0,t5 ; lw t4,0(t5) ; nop ; jr t4 ; nop   (0xA4..0xBC)
+    #   table @ 0x800100C0: 0x800100C8, 0x800100D4
+    #   0x800100E0 exit: jr ra ; nop
+    exit2_pc = 0x800100E0
+    j_exit2 = 0x08000000 | ((exit2_pc >> 2) & 0x03FFFFFF)
+    body += [0x3C0D8001, 0x35AD00C0, 0x008D6820, 0x8DAC0000, 0x00000000, 0x01800008, 0x00000000]
+    body += [0x800100C8, 0x800100D4]
+    body += [0x24020001, j_exit2, 0x00000000]
+    body += [0x24020002, j_exit2, 0x00000000]
+    body += [0x03E00008, 0x00000000]
     return make_psxexe(LOAD, w(body))
 
 
@@ -97,7 +111,7 @@ def gen_c(recompiler, tmp):
     with open(psx, "wb") as f:
         f.write(build_exe())
     with open(seeds, "w") as f:
-        f.write("0x80010000\n0x80010060\n")
+        f.write("0x80010000\n0x80010060\n0x800100A4\n")
     r = subprocess.run([recompiler, psx, "--seeds", seeds, "--out-dir", out],
                        capture_output=True, text=True)
     if r.returncode != 0:
@@ -148,11 +162,18 @@ def main():
         if not re.search(r"case 0x%08Xu:\s*(?:\n.*?)*?goto block_%08X;" % (t, t), c):
             fails.append("missing self-limited case 0x%08X -> goto block_%08X" % (t, t))
 
+    # Third function: the same table formed with `add`.
+    if not re.search(r"/\* self-limited jump table 0x800100C0 \(rom 0x800100C0\), 2 entries, unchecked index \*/", c):
+        fails.append("no self-limited table switch comment for the add-formed table 0x800100C0")
+    for t in (0x800100C8, 0x800100D4):
+        if not re.search(r"case 0x%08Xu:\s*(?:\n.*?)*?goto block_%08X;" % (t, t), c):
+            fails.append("missing add-formed case 0x%08X -> goto block_%08X" % (t, t))
+
     for f in fails:
         print("FAIL:", f)
     if fails:
         return 1
-    print("PASS: computed-stride jump and self-limited table each emit a switch over every entry.")
+    print("PASS: computed-stride jump and self-limited tables (addu and add) each emit a switch over every entry.")
     return 0
 
 
