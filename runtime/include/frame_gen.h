@@ -106,6 +106,16 @@ typedef struct FgCamFit {
     uint32_t clamped;        /* fg_cam_place: vertices the in-between camera passes (frame rejected) */
     uint32_t guessed;        /* fg_cam_place: vertices without a projection placed by a triangle
                               * mean over a motion that varies by more than 1 px */
+    /* fg_cam_place diagnostic: triangles whose corners move apart by more
+     * than FG_STRETCH_PX (a stretched triangle, drawn as a spike), the
+     * largest such spread, and that triangle's corner modes (FG_PLACE_*),
+     * paired flags and newer screen position. */
+    uint32_t mispaired;      /* fg_cam_fit: object corners paired with another instance of
+                              * their mesh, moved with their triangle instead */
+    uint32_t stretched;
+    float    stretch_max;
+    uint8_t  stretch_mode[3], stretch_paired[3];
+    float    stretch_x, stretch_y;
     FgView   v[FG_MAX_VIEWS];
 } FgCamFit;
 
@@ -114,9 +124,10 @@ typedef struct FgVert {
     uint8_t  mode;           /* FG_PLACE_* */
     int8_t   view;           /* index into FgCamFit.v, -1 */
     uint8_t  paired;         /* the older frame has this vertex */
-    float    a[3];           /* FG_PLACE_OBJECT: the older camera-space position */
+    float    a[3];           /* paired: the older camera-space position (FG_PLACE_OBJECT lerps from it) */
 } FgVert;
 enum { FG_PLACE_UNCHANGED = 0, FG_PLACE_CAMERA, FG_PLACE_OBJECT, FG_PLACE_NEIGHBOUR };
+#define FG_STRETCH_PX 8.0f   /* FgCamFit.stretched threshold, native px */
 
 /* Fits the camera motion older -> newer per view and decides each newer
  * vertex's placement; returns fit->ok (the verdict). */

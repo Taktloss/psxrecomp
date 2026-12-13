@@ -119,6 +119,8 @@
 #include <stdatomic.h>
 #include "png_write.h"   /* png_write_rgb — present_shot readback */
 static uint64_t s_fg_flips;   /* frame generation (below): game frames seen */
+/* The stretch of the in-between frame drawn last (PSX_FG_STRETCH_SHOT). */
+static float     s_fg_stretch_last = 0.0f;
 
 #ifndef GL_BGRA
 #define GL_BGRA 0x80E1
@@ -10480,6 +10482,37 @@ static void gl_swap_with_osd(void) {
         char shot_path[512];
         /* PSX_PRESENT_SHOT_GENERATED=1 (diagnostic): a staged present_shot
          * waits for the next generated frame (frame generation). */
+        /* PSX_FG_STRETCH_SHOT=PX (diagnostic): write every presented
+         * in-between frame whose worst triangle stretches by more than PX
+         * (FgCamFit.stretch_max) as PSX_FG_STRETCH_DIR/stretch_<flip>_<px>.png,
+         * at most 64 per run. */
+        {
+            static float st_px = -1.0f; static int st_n = 0;
+            if (st_px < 0.0f) {
+                const char *e = getenv("PSX_FG_STRETCH_SHOT");
+                st_px = e ? (float)atof(e) : 0.0f;
+            }
+            if (st_px > 0.0f && s_fg_presenting && s_fg_stretch_last > st_px && st_n < 64) {
+                const char *dir = getenv("PSX_FG_STRETCH_DIR");
+                int ww = 0, wh = 0;
+                SDL_GL_GetDrawableSize(s_win, &ww, &wh);
+                uint8_t *rows = ww > 0 && wh > 0 ? (uint8_t *)malloc((size_t)ww * wh * 3) : NULL;
+                uint8_t *flip = rows ? (uint8_t *)malloc((size_t)ww * wh * 3) : NULL;
+                if (rows && flip) {
+                    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+                    glReadPixels(0, 0, ww, wh, GL_RGB, GL_UNSIGNED_BYTE, rows);
+                    for (int y = 0; y < wh; y++)
+                        memcpy(flip + (size_t)y * ww * 3, rows + (size_t)(wh - 1 - y) * ww * 3, (size_t)ww * 3);
+                    char fn[600];
+                    snprintf(fn, sizeof fn, "%s/stretch_%llu_%03d_%d.png", dir && *dir ? dir : ".",
+                             (unsigned long long)s_fg_flips, st_n, (int)s_fg_stretch_last);
+                    FILE *pf = fopen(fn, "wb");
+                    if (pf) { png_write_rgb(pf, flip, (uint32_t)ww, (uint32_t)wh); fclose(pf); }
+                    st_n++;
+                }
+                free(rows); free(flip);
+            }
+        }
         static int gen_only = -1;
         if (gen_only < 0) {
             const char *e = getenv("PSX_PRESENT_SHOT_GENERATED");
@@ -12189,6 +12222,12 @@ static _Atomic int s_fg_flip_vb = 1;
 static FgVert   *s_fg_verts = NULL; static uint32_t s_fg_verts_cap = 0;
 static float    *s_fg_px = NULL, *s_fg_py = NULL; static uint32_t s_fg_pos_cap = 0;
 static FgCamFit  s_fg_fit;
+/* Stretched-triangle diagnostic over drawn in-between frames (frame_gen
+ * stretch_*): frames with any, the worst spread and that triangle. */
+static unsigned long long s_fg_stretch_frames = 0, s_fg_stretch_tris = 0;
+static float     s_fg_stretch_max = 0.0f, s_fg_stretch_x = 0.0f, s_fg_stretch_y = 0.0f;
+static uint8_t   s_fg_stretch_mode[3], s_fg_stretch_paired[3];
+static unsigned long long s_fg_stretch_flip = 0;
 static float     s_fg_margin[FG_MAX_VIEWS][4];   /* fg_cam_place, per generated frame */
 static int       s_fg_reproject = 0;            /* [video] frame_generation_method: reprojection (opt-in), else redraw */
 static void      rp_snapshot_list(int li, const int disp[4]);
@@ -12839,6 +12878,18 @@ static void fg_replay(const FgList *a, const FgList *b, double t, GLuint gen_wid
         }
         if (s_fg_pos_cap >= b->prims.n) {
             fg_cam_place(&b->prims, &s_fg_fit, s_fg_verts, t, s_fg_px, s_fg_py, s_fg_margin);
+            s_fg_stretch_last = s_fg_fit.stretched ? s_fg_fit.stretch_max : 0.0f;
+            if (s_fg_fit.stretched) {
+                s_fg_stretch_frames++;
+                s_fg_stretch_tris += s_fg_fit.stretched;
+                if (s_fg_fit.stretch_max > s_fg_stretch_max) {
+                    s_fg_stretch_max = s_fg_fit.stretch_max;
+                    memcpy(s_fg_stretch_mode, s_fg_fit.stretch_mode, 3);
+                    memcpy(s_fg_stretch_paired, s_fg_fit.stretch_paired, 3);
+                    s_fg_stretch_x = s_fg_fit.stretch_x; s_fg_stretch_y = s_fg_fit.stretch_y;
+                    s_fg_stretch_flip = s_fg_flips;
+                }
+            }
             if (a) fg_hud_lerp(&b->prims, &a->prims, 1.0 - t, s_fg_px, s_fg_py, 24.0f);
             placed = 1;
         }
@@ -14653,7 +14704,8 @@ int gl_renderer_frame_gen_json(char *out, int cap) {
         "\"trips_late\":%u,\"trips_backed_up\":%u,\"trips_behind\":%u,"
         "\"place_camera\":%u,\"place_object\":%u,\"place_neighbour\":%u,"
         "\"place_unchanged\":%u,\"skip_unplaced\":%llu,\"rp_older\":%llu,\"pz_scale\":%.4f,\"cam_angle_deg\":%.3f,\"cam_shift\":%.1f,"
-        "\"clamped\":%u,\"guessed\":%u,\"verdict_ok\":%d,\"rejected\":%llu,\"reject_why\":\"%s\",\"noplan_why\":\"%s\",\"rp_ms\":[%.3f,%.3f,%.3f],\"rp_zn\":%u,\"reprojected\":%llu,\"reproject_fallback\":%llu,\"reproject\":%d,\"np\":[%llu,%llu,%llu,%llu],\"end_ahead\":%llu,\"end_bp\":%llu,\"end_phase\":%llu",
+        "\"clamped\":%u,\"guessed\":%u,\"verdict_ok\":%d,\"rejected\":%llu,\"reject_why\":\"%s\",\"noplan_why\":\"%s\",\"rp_ms\":[%.3f,%.3f,%.3f],\"rp_zn\":%u,\"reprojected\":%llu,\"reproject_fallback\":%llu,\"reproject\":%d,\"np\":[%llu,%llu,%llu,%llu],\"end_ahead\":%llu,\"end_bp\":%llu,\"end_phase\":%llu,"
+        "\"stretch_frames\":%llu,\"stretch_tris\":%llu,\"stretch_max\":%.1f,\"stretch_mode\":[%u,%u,%u],\"stretch_paired\":[%u,%u,%u],\"stretch_xy\":[%.1f,%.1f],\"stretch_flip\":%llu",
         s_fg_on, s_fg_on && s_rth_on && open, s_fg_force,
         (unsigned long long)s_fg_generated, (unsigned long long)s_fg_real_presents,
         (unsigned long long)s_fg_flips, (unsigned long long)s_fg_dups,
@@ -14685,7 +14737,11 @@ int gl_renderer_frame_gen_json(char *out, int cap) {
         (unsigned long long)s_fg_np_brk, (unsigned long long)s_fg_np_stale,
         (unsigned long long)s_fg_np_held, (unsigned long long)s_fg_np_room,
         (unsigned long long)s_fg_end_ahead, (unsigned long long)s_fg_end_bp,
-        (unsigned long long)s_fg_end_phase);
+        (unsigned long long)s_fg_end_phase,
+        s_fg_stretch_frames, s_fg_stretch_tris, (double)s_fg_stretch_max,
+        s_fg_stretch_mode[0], s_fg_stretch_mode[1], s_fg_stretch_mode[2],
+        s_fg_stretch_paired[0], s_fg_stretch_paired[1], s_fg_stretch_paired[2],
+        (double)s_fg_stretch_x, (double)s_fg_stretch_y, s_fg_stretch_flip);
 }
 
 /* ---- the recording vtable ------------------------------------------------ */

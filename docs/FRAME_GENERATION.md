@@ -76,6 +76,14 @@ has measured time to spare.
   disagree are objects (cars, the followed car). Verdict: no projections, a
   view with few pairs or under half inliers, or a turn/travel no camera makes
   between two frames rejects the generated frame (the real frame shows).
+- **Instances.** Several instances of one mesh (racers of one model) share
+  vertex identities and are paired vertex by vertex, so where they pass close
+  one corner can pair with the other instance. In a moving triangle whose
+  three corners are paired, two corners that agree outvote a third whose
+  motion differs from both by more than 1.5 of the triangle's longest edge
+  (more than a ~97 degree turn between game frames): that corner, at its
+  screen position in every triangle, moves with its neighbours
+  (`mispaired`) instead of dragging a spike across the in-between frames.
 - **Drawing** (`fg_cam_place`). One real frame is redrawn from an
   in-between camera: world vertices re-projected through the fraction of the
   fitted motion, object vertices lerped in camera space, CPU-built vertices
@@ -225,6 +233,14 @@ camera fit (`views`, `pairs`, `inliers`, `place_*`, `cam_angle_deg`,
 `cam_shift`), verdict (`verdict_ok`, `rejected`, `reject_why`), breaker,
 ceiling, last hold, total swaps.
 
+`stretch_frames`, `stretch_tris`, `stretch_max`, `stretch_mode`,
+`stretch_paired`, `stretch_xy`, `stretch_flip`: drawn in-between frames with
+a triangle whose corners move apart by more than 8 native px (perspective on
+large near triangles does this legitimately), and the worst such triangle so
+far. `PSX_FG_STRETCH_SHOT=PX` (diagnostic) writes each presented in-between
+frame whose worst triangle stretches by more than PX to
+`PSX_FG_STRETCH_DIR/stretch_<flip>_<n>_<px>.png` (at most 64 per run).
+
 `PSX_PRESENT_SHOT_GENERATED=1` (diagnostic): a staged `present_shot` is
 taken at the next generated frame instead of the next present, to inspect
 in-between images in game. `PSX_PRESENT_SHOT_BURST=N`: a staged
@@ -238,7 +254,9 @@ the in-between frames that lead up to it).
   repeated texture, redrawn in another order with a row culled and one added
   (the case the old draw-order matcher paired wrongly: 225 of 226 pairs) -
   phase 0 / 0.5 / 1 land where the older / halfway / newer camera sees each
-  vertex; a followed car, a HUD triangle, a CPU-built vertex; the verdict
+  vertex; a followed car, a HUD triangle, a CPU-built vertex; two instances
+  of one mesh passing close (a corner paired with the other instance moves
+  with its own triangle, no stretched triangle); the verdict
   (no projections, a cut, an impossible turn, inconsistent motion); the plan,
   breaker, cost, pace, ceiling.
 - `render_thread_test`: the tick hook runs on the render thread with the

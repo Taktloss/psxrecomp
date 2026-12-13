@@ -160,6 +160,60 @@ static void test_objects_hud_neighbours(void) {
     fg_prims_free(&a); fg_prims_free(&b);
 }
 
+/* Two instances of one mesh (the same vertex identities) close together,
+ * both moving: one corner of A lands next to where B's corner was, so it is
+ * paired with B (the nearest by far) while A's other corners pair with A.
+ * Lerped from B's corner, that corner would drag a long spike across the
+ * in-between frames; it moves with its triangle instead. */
+static void test_mispaired_instance(void) {
+    const Cam co = { { 0, 0, 0 }, 0.0 };
+    FgPrimList a = { 0 }, b = { 0 };
+    stand(&a, &co, 0, GH, 0);
+    stand(&b, &co, 0, GH, 0);
+    const float ao[3][3] = { { -140, 0, 600 }, { -100, 0, 600 }, { -120, 40, 600 } };
+    const float bo[3][3] = { { -58, 4, 600 }, { 200, 0, 600 }, { 220, 40, 600 } };
+    const float dx = 80.0f;   /* both move this far in x */
+    FgPrim pa, pb;
+    for (int f = 0; f < 2; f++) {
+        memset(&pa, 0, sizeof pa); memset(&pb, 0, sizeof pb);
+        pa.key = pb.key = 9; pa.view = pb.view = 1;
+        for (int k = 0; k < 3; k++) {
+            pa.vid[k] = pb.vid[k] = 900000u + (uint32_t)k;
+            for (int c = 0; c < 3; c++) {
+                pa.p[k][c] = ao[k][c] + (c == 0 && f ? dx : 0.0f);
+                pb.p[k][c] = bo[k][c] + (c == 0 && f ? dx : 0.0f);
+            }
+            pa.h[k] = pb.h[k] = (float)HH;
+            pa.x[k] = (float)(160.0 + HH * pa.p[k][0] / pa.p[k][2]);
+            pa.y[k] = (float)(120.0 + HH * pa.p[k][1] / pa.p[k][2]);
+            pb.x[k] = (float)(160.0 + HH * pb.p[k][0] / pb.p[k][2]);
+            pb.y[k] = (float)(120.0 + HH * pb.p[k][1] / pb.p[k][2]);
+        }
+        add(f ? &b : &a, pa); add(f ? &b : &a, pb);
+    }
+    FgCamParams cp;
+    fg_cam_defaults(&cp);
+    FgVert *v = (FgVert *)malloc(sizeof(FgVert) * b.n * 3);
+    float *x = (float *)malloc(sizeof(float) * b.n * 3), *y = (float *)malloc(sizeof(float) * b.n * 3);
+    FgCamFit fit;
+    check(fg_cam_fit(&a, &b, &cp, &fit, v) == 1, "two instances: the world gives a camera");
+    check(fit.mispaired == 1, "two instances: the corner paired with the other instance is found");
+    fg_cam_place(&b, &fit, v, 0.0, x, y, NULL);
+    const uint32_t ia = 3 * (b.n - 2);
+    /* At phase 0 A is where it was: its corners keep A's shape. */
+    float worst = 0.0f;
+    for (int k = 0; k < 3; k++) {
+        const float ex = x[ia + k] - (float)(160.0 + HH * ao[k][0] / ao[k][2]);
+        const float ey = y[ia + k] - (float)(120.0 + HH * ao[k][1] / ao[k][2]);
+        const float e = sqrtf(ex * ex + ey * ey);
+        if (e > worst) worst = e;
+    }
+    check(worst < 1.0f, "two instances: A's corner moves with A, no spike");
+    check(fit.stretched == 0, "two instances: no stretched triangle");
+    free(v); free(x); free(y);
+    fg_prims_free(&a); fg_prims_free(&b);
+}
+
 static void test_verdict(void) {
     const Cam co = { { 0, 0, 0 }, 0.0 }, cn = { { 0, 0, 40 }, 0.02 }, far = { { 0, 0, 0 }, 0.9 };
     FgCamParams cp;
@@ -531,6 +585,7 @@ int main(void) {
     test_pace();
     test_camera_reordered();
     test_objects_hud_neighbours();
+    test_mispaired_instance();
     test_verdict();
     test_plan();
     test_breaker();

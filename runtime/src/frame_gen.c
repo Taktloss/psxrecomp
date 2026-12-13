@@ -341,6 +341,7 @@ int fg_cam_fit(const FgPrimList *older, const FgPrimList *newer, const FgCamPara
                     uint32_t lo = 0, hi = np;
                     while (lo < hi) { const uint32_t m = (lo + hi) / 2; if (src_cmp(&pb[m], &key) < 0) lo = m + 1; else hi = m; }
                     fv->paired = lo < np && src_cmp(&pb[lo], &key) == 0;
+                    if (fv->paired) memcpy(fv->a, pa[lo].p, sizeof fv->a);
                     if (fv->paired && !in[lo] &&
                         dist3(pa[lo].p, pr->p[k]) < p->max_obj * fabsf(pr->p[k][2]) + 1.0f) {
                         fv->mode = FG_PLACE_OBJECT;
@@ -368,6 +369,78 @@ int fg_cam_fit(const FgPrimList *older, const FgPrimList *newer, const FgCamPara
     if (!all) {
         for (uint32_t j = 0; j < newer->n * 3u; j++) verts[j].mode = FG_PLACE_UNCHANGED;
         return 0;
+    }
+    /* A corner paired with another instance of its mesh. Instances share
+     * vertex identities and are paired vertex by vertex, so where two of
+     * them pass close (racers bunched at a start) one corner can find the
+     * other instance's older corner nearer than its own. The corners of one
+     * rigid triangle move almost alike (a turn of up to ~97 degrees between
+     * game frames moves them apart by at most 1.5 edges); when two paired
+     * corners of a moving triangle agree and the third moves apart from both
+     * by more, the third is mispaired (an object corner lerped from the other
+     * instance, or one whose wrong partner happened to sit still and passed
+     * for the world). It moves with its triangle instead,
+     * at that screen position in every triangle (the corner is shared), so
+     * it no longer drags a spike across the in-between frames. */
+    {
+        const uint32_t nc = newer->n * 3u;
+        uint32_t nbad = 0;
+        uint32_t cap = 64;
+        while (cap < nc * 2u) cap <<= 1;
+        int64_t *bad = (int64_t *)malloc((size_t)cap * sizeof *bad);
+        if (bad) {
+            for (uint32_t h = 0; h < cap; h++) bad[h] = INT64_MIN;
+            for (uint32_t j = 0; j < newer->n; j++) {
+                const FgPrim *pr = &newer->v[j];
+                const FgVert *fv = &verts[3 * j];
+                int nobj = 0, placed = 1;
+                for (int k = 0; k < 3; k++) {
+                    nobj += fv[k].mode == FG_PLACE_OBJECT;
+                    placed &= fv[k].paired &&
+                              (fv[k].mode == FG_PLACE_OBJECT || fv[k].mode == FG_PLACE_CAMERA);
+                }
+                if (!nobj || !placed) continue;
+                float d[3][3], edge = 0.0f;
+                for (int k = 0; k < 3; k++) {
+                    const int k1 = (k + 1) % 3;
+                    for (int c = 0; c < 3; c++) d[k][c] = pr->p[k][c] - fv[k].a[c];
+                    const float e = dist3(pr->p[k], pr->p[k1]);
+                    if (e > edge) edge = e;
+                }
+                const float lim = 1.5f * edge + 1.0f;
+                for (int k = 0; k < 3; k++) {
+                    const int k1 = (k + 1) % 3, k2 = (k + 2) % 3;
+                    if (dist3(d[k1], d[k2]) > lim) continue;
+                    if (dist3(d[k], d[k1]) <= lim || dist3(d[k], d[k2]) <= lim) continue;
+                    const int64_t q = ((int64_t)lrintf(pr->x[k] * 16.0f) << 32) ^
+                                      ((int64_t)(uint32_t)lrintf(pr->y[k] * 16.0f)) ^
+                                      ((int64_t)pr->view << 56);
+                    uint32_t h = (uint32_t)(((uint64_t)q * 0x9E3779B97F4A7C15ull) >> 40) & (cap - 1);
+                    while (bad[h] != INT64_MIN && bad[h] != q) h = (h + 1) & (cap - 1);
+                    if (bad[h] == INT64_MIN) { bad[h] = q; nbad++; }
+                }
+            }
+            if (nbad) {
+                for (uint32_t j = 0; j < newer->n; j++) {
+                    const FgPrim *pr = &newer->v[j];
+                    for (int k = 0; k < 3; k++) {
+                        FgVert *fv = &verts[3 * j + k];
+                        if (fv->mode != FG_PLACE_OBJECT && fv->mode != FG_PLACE_CAMERA) continue;
+                        int obj = 0;
+                        for (int m = 0; m < 3; m++) obj |= verts[3 * j + m].mode == FG_PLACE_OBJECT;
+                        if (!obj) continue;
+                        const int64_t q = ((int64_t)lrintf(pr->x[k] * 16.0f) << 32) ^
+                                          ((int64_t)(uint32_t)lrintf(pr->y[k] * 16.0f)) ^
+                                          ((int64_t)pr->view << 56);
+                        uint32_t h = (uint32_t)(((uint64_t)q * 0x9E3779B97F4A7C15ull) >> 40) & (cap - 1);
+                        while (bad[h] != INT64_MIN && bad[h] != q) h = (h + 1) & (cap - 1);
+                        if (bad[h] == q) fv->mode = FG_PLACE_NEIGHBOUR;
+                    }
+                }
+            }
+            free(bad);
+        }
+        fit->mispaired = nbad;
     }
     /* An unpaired vertex of a moving object (a camera-attached sky dome
      * whose vertex was culled last frame) moves with the object, not with
@@ -620,6 +693,30 @@ void fg_cam_place(const FgPrimList *newer, FgCamFit *fit, const FgVert *verts,
     free(done);
     fit->clamped = clamped;
     fit->guessed = guessed;
+    /* Diagnostic: corners of one triangle that move apart stretch it. */
+    fit->stretched = 0;
+    fit->stretch_max = 0.0f;
+    for (uint32_t j = 0; j < n; j++) {
+        float worst = 0.0f;
+        for (int k = 0; k < 3; k++) {
+            const uint32_t i0 = 3 * j + k, i1 = 3 * j + (k + 1) % 3;
+            if (isnan(dxs[i0]) || isnan(dxs[i1]) || isnan(dys[i0]) || isnan(dys[i1])) continue;
+            const float ex = dxs[i0] - dxs[i1], ey = dys[i0] - dys[i1];
+            const float d = sqrtf(ex * ex + ey * ey);
+            if (d > worst) worst = d;
+        }
+        if (worst <= FG_STRETCH_PX) continue;
+        fit->stretched++;
+        if (worst > fit->stretch_max) {
+            fit->stretch_max = worst;
+            for (int k = 0; k < 3; k++) {
+                fit->stretch_mode[k] = verts[3 * j + k].mode;
+                fit->stretch_paired[k] = verts[3 * j + k].paired;
+            }
+            fit->stretch_x = newer->v[j].x[0];
+            fit->stretch_y = newer->v[j].y[0];
+        }
+    }
     /* Opt-in reprojection policy only: small views stay as the
      * real frame drew them: their camera is fitted from a few dozen
      * vertices, and a wrong fit threw their lane marks across the screen as
