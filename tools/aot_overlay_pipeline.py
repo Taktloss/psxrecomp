@@ -1056,7 +1056,7 @@ def generation_inputs(profile_path, profile, game_toml, recompiler, disc_digests
                       for spec in profile.get('mod_packages', [])})
     if profile.get('bios_resident'):
         manifest = tools_dir / 'aot_overlay_spike/bios_resident_code.json'
-        rom = Path(os.environ.get('PSXRECOMP_BIOS_ROM') or FRAMEWORK / 'bios/SCPH1001.BIN')
+        rom = Path(extractor.default_bios_rom())
         inputs['bios_resident'] = dict(manifest=digest(manifest) if manifest.is_file() else None,
                                        rom=digest(rom) if rom.is_file() else None)
     return inputs, hashlib.sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()

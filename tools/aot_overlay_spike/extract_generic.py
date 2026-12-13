@@ -873,6 +873,19 @@ def add_consensus_fallback(record,member):
             f"0x{addr:08X}" for addr in member['direct_seeds']]
     return record
 
+def default_bios_rom():
+    """The BIOS ROM whose resident recipe applies when none is given:
+    PSXRECOMP_BIOS_ROM, else the framework's retail SCPH1001.BIN when present,
+    else its bundled OpenBIOS (the release default)."""
+    env=os.environ.get('PSXRECOMP_BIOS_ROM')
+    if env:
+        return env
+    bios_dir=os.path.abspath(os.path.join(os.path.dirname(os.path.abspath(__file__)),
+                                          '..', '..', 'bios'))
+    retail=os.path.join(bios_dir, 'SCPH1001.BIN')
+    return retail if os.path.isfile(retail) else os.path.join(bios_dir, 'openbios.bin')
+
+
 def bios_resident_records(bios_path=None, manifest_path=None):
     """Build guarded captures for BIOS-installed RAM code known by exact hash.
 
@@ -889,8 +902,7 @@ def bios_resident_records(bios_path=None, manifest_path=None):
     if manifest_path is None:
         manifest_path=os.path.join(here, 'bios_resident_code.json')
     if bios_path is None:
-        bios_path=os.environ.get('PSXRECOMP_BIOS_ROM') or os.path.abspath(
-            os.path.join(here, '..', '..', 'bios', 'SCPH1001.BIN'))
+        bios_path=default_bios_rom()
     if not os.path.isfile(manifest_path) or not os.path.isfile(bios_path):
         return []
 
@@ -952,6 +964,27 @@ def bios_resident_records(bios_path=None, manifest_path=None):
                              'name a listed code word')
         record=rec(start, bytes(data), [], dispatch_extra=entries,
                    producer_ranges=producer_ranges)
+        # Optional: the segments the code is entered through (capture schema
+        # v3, docs/SEGMENT_AWARE_CODE.md section 5.7), e.g. a patch that jumps
+        # to the helper's uncached KSEG1 alias. Each PC must name a listed
+        # dispatch entry in its own segment; unlisted entries stay KSEG0.
+        segments=image.get('dispatch_entry_segments')
+        if segments is not None:
+            seg_base={'kuseg': 0x00000000, 'kseg0': 0x80000000, 'kseg1': 0xA0000000}
+            if not isinstance(segments, dict):
+                raise ValueError(f'{manifest_path}: dispatch_entry_segments must be an object')
+            entry_phys={e & 0x1FFFFFFF for e in entries}
+            out={}
+            for name, pcs in segments.items():
+                if name not in seg_base:
+                    raise ValueError(f'{manifest_path}: unknown segment {name!r}')
+                vals=[number(v, 'segment entry') for v in pcs]
+                for v in vals:
+                    if (v & 0xE0000000) != seg_base[name] or (v & 0x1FFFFFFF) not in entry_phys:
+                        raise ValueError(f'{manifest_path}: {name} entry 0x{v:08X} is not '
+                                         'a listed dispatch entry in that segment')
+                out[name]=[f'0x{v:08X}' for v in sorted(vals)]
+            record['dispatch_entry_segments']=out
         record['producer']='bios_resident_manifest'
         record['bios_sha256']=bios_sha
         record['producer_name']=str(image.get('name', 'BIOS resident code'))
@@ -983,7 +1016,8 @@ def main():
                          'declares it another way); repeatable')
     ap.add_argument('--bios', default=None,
                     help='BIOS ROM for exact-hash resident-code recipes (default: '
-                         'PSXRECOMP_BIOS_ROM or framework bios/SCPH1001.BIN)')
+                         'PSXRECOMP_BIOS_ROM, else framework bios/SCPH1001.BIN, '
+                         'else bios/openbios.bin)')
     ap.add_argument('--bios-resident-manifest', default=None,
                     help='resident-code recipe JSON (default: bundled manifest)')
     ap.add_argument('--no-bios-resident', action='store_true',

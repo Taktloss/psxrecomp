@@ -4,6 +4,7 @@ import collections
 import importlib.util
 import hashlib
 import json
+import os
 import pathlib
 import struct
 import subprocess
@@ -402,6 +403,55 @@ def main():
         assert result.returncode == 2
         assert '--only-bios-resident conflicts' in result.stderr
         assert out.read_text() == 'preserve-me'
+
+        # Entry segments (capture schema v3): a patch that jumps to the
+        # helper's uncached KSEG1 alias names that entry, which must be a
+        # listed dispatch entry spelled in its own segment.
+        def seg_manifest(segments):
+            manifest.write_text(json.dumps({
+                'schema': 'psxrecomp bios resident code v1',
+                'images': [{
+                    'bios_sha256': hashlib.sha256(b'test bios').hexdigest(),
+                    'region_start': '0x8000DF80', 'region_size': '0x10',
+                    'code_fragments': [{'address': '0x8000DF80', 'words': [
+                        '0x03E00008', '0x00000000', '0x03E00008', '0x00000000']}],
+                    'dispatch_entry_pcs': ['0x8000DF80', '0x8000DF88'],
+                    'dispatch_entry_segments': segments,
+                }],
+            }), encoding='utf-8')
+        bios.write_bytes(b'test bios')
+        seg_manifest({'kseg1': ['0xA000DF88']})
+        rec = MOD.bios_resident_records(str(bios), str(manifest))[0]
+        assert rec['dispatch_entry_segments'] == {'kseg1': ['0xA000DF88']}
+        for bad in ({'kseg1': ['0x8000DF88']},      # not spelled in kseg1
+                    {'kseg1': ['0xA000DF84']},      # not a dispatch entry
+                    {'kseg2': ['0xC000DF88']}):     # not a RAM segment
+            seg_manifest(bad)
+            try:
+                MOD.bios_resident_records(str(bios), str(manifest))
+                assert False, f'bad entry segments accepted: {bad}'
+            except ValueError:
+                pass
+
+    # Without PSXRECOMP_BIOS_ROM or a retail SCPH1001.BIN the recipe applies
+    # to the bundled OpenBIOS (the release default), and the bundled manifest
+    # has an image for it.
+    saved = os.environ.pop('PSXRECOMP_BIOS_ROM', None)
+    try:
+        rom = MOD.default_bios_rom()
+        if not (ROOT / 'bios' / 'SCPH1001.BIN').is_file():
+            assert pathlib.Path(rom).name == 'openbios.bin'
+            if pathlib.Path(rom).is_file():
+                recs = MOD.bios_resident_records()
+                assert len(recs) == 1
+                assert recs[0]['dispatch_entry_segments'] == {
+                    'kseg1': ['0xA000DFAC', '0xA000DFC0', '0xA000DFD4']}
+        os.environ['PSXRECOMP_BIOS_ROM'] = '/explicit/rom.bin'
+        assert MOD.default_bios_rom() == '/explicit/rom.bin'
+    finally:
+        os.environ.pop('PSXRECOMP_BIOS_ROM', None)
+        if saved is not None:
+            os.environ['PSXRECOMP_BIOS_ROM'] = saved
 
     print("ALL PASS")
 
