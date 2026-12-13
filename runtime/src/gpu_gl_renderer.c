@@ -12188,6 +12188,7 @@ typedef struct {
     FgState   start;                           /* draw state at the list start */
     int       valid, wide, disp[4];            /* closed: display rect it shows */
     int       wide_w, wide_off, scale, linear, force43;
+    int       feedback;                        /* samples a display buffer */
 } FgList;
 static int rp_is_car(const FgList *L, uint32_t pi);
 /* Raw triangle captured while recording a list (absolute coords). */
@@ -12244,6 +12245,7 @@ static int       s_fg_src_valid = 0; static int32_t s_fg_src[21];
 static uint32_t  s_fg_src_seen = 0;
 static uint64_t  s_fg_rejected = 0;           /* flips the verdict refused */
 static const char *s_fg_reject_why = NULL;
+static uint64_t s_fg_rej_feedback = 0;   /* rejected: framebuffer feedback */
 static FgBreaker s_fg_brk;
 static int       s_fg_brk_init = 0;
 static uint64_t  s_fg_bp_seen = 0, s_fg_bp_ns_seen = 0;
@@ -12564,6 +12566,68 @@ static void fg_rotate(void) {
 }
 
 /* Called for every replayed record (gl_rth_exec), before it executes. */
+/* Does a textured draw sample a display buffer (texpage tp, texel coords
+ * u0..u1, v0..v1)? Framebuffer feedback: the game blends what a buffer
+ * shows into its next frame (a motion trail), so the image depends on the
+ * frames presented before it, which in-between frames cannot reproduce. */
+static int fg_tex_reads_disp(int tp, int u0, int v0, int u1, int v1) {
+    const int depth = (tp >> 7) & 3;
+    const int sh = depth == 0 ? 2 : depth == 1 ? 1 : 0;   /* texels per halfword: 4, 2, 1 */
+    if (u0 < 0) u0 = 0;
+    if (v0 < 0) v0 = 0;
+    if (u1 > 255) u1 = 255;
+    if (v1 > 255) v1 = 255;
+    if (u1 < u0 || v1 < v0) return 0;
+    const int x0 = (tp & 0xF) * 64 + (u0 >> sh), x1 = (tp & 0xF) * 64 + (u1 >> sh);
+    const int y0 = ((tp >> 4) & 1) * 256 + v0, y1 = ((tp >> 4) & 1) * 256 + v1;
+    for (int i = 0; i < s_fg_nbuf; i++) {
+        const int *b = s_fg_buf[i];
+        if (x1 >= b[0] && x0 < b[0] + b[2] && y1 >= b[1] && y0 < b[1] + b[3]) return 1;
+    }
+    return 0;
+}
+
+static int fg_rec_reads_disp(uint16_t op, const void *payload) {
+    const int32_t *v = (const int32_t *)payload;
+    int u[3], w[3], n = 3, tp;
+    switch (op) {
+    case RTH_TEX_TRI:
+        for (int i = 0; i < 3; i++) { u[i] = v[4 * i + 2]; w[i] = v[4 * i + 3]; }
+        tp = v[14];
+        break;
+    case RTH_SHADED_TEX_TRI:
+        for (int i = 0; i < 3; i++) { u[i] = v[5 * i + 2]; w[i] = v[5 * i + 3]; }
+        tp = v[17];
+        break;
+    case RTH_TEX_RECT:   /* x, y, w, h, u, v, cx, cy, tp */
+        u[0] = v[4]; w[0] = v[5]; u[1] = v[4] + v[2] - 1; w[1] = v[5] + v[3] - 1; n = 2;
+        tp = v[8];
+        break;
+    case RTH_TEX_RECT_SCALED:   /* x, y, w, h, u0, v0, u1, v1, cx, cy, tp */
+        u[0] = v[4]; w[0] = v[5]; u[1] = v[6]; w[1] = v[7]; n = 2;
+        tp = v[10];
+        break;
+    case RTH_PROJ_TRI: {
+        PSXProjectedVertex vx[3];
+        memcpy(vx, payload, sizeof vx);
+        const int32_t *a = (const int32_t *)((const uint8_t *)payload + sizeof vx);
+        for (int i = 0; i < 3; i++) { u[i] = (int)floor(vx[i].u); w[i] = (int)floor(vx[i].v); }
+        tp = a[0];
+        break;
+    }
+    default:
+        return 0;
+    }
+    int u0 = u[0], u1 = u[0], v0 = w[0], v1 = w[0];
+    for (int i = 1; i < n; i++) {
+        if (u[i] < u0) u0 = u[i];
+        if (u[i] > u1) u1 = u[i];
+        if (w[i] < v0) v0 = w[i];
+        if (w[i] > v1) v1 = w[i];
+    }
+    return fg_tex_reads_disp(tp, u0, v0, u1, v1);
+}
+
 static void fg_capture(const RtCmd *c, const void *payload) {
     if (c->op == RTH_FG_SRC) {
         memcpy(s_fg_src, payload, sizeof s_fg_src);
@@ -12600,6 +12664,7 @@ static void fg_capture(const RtCmd *c, const void *payload) {
     FgList *l = &s_fg_l[s_fg_cur];
     int r = fg_list_append(l, c->op, c->flags, payload, c->payload);
     if (r < 0) return;
+    if (!l->feedback && fg_rec_reads_disp(c->op, payload)) l->feedback = 1;
     if (c->op == RTH_PRECISE) {
         const int32_t *v = (const int32_t *)payload;
         s_fg_pc_valid = v[0] != 0;
@@ -12688,6 +12753,7 @@ static void fg_list_close(FgList *l, const int disp[4]) {
 static void fg_list_open(void) {
     FgList *l = &s_fg_l[s_fg_cur];
     fg_list_clear(l);
+    l->feedback = 0;
     fg_state_capture(&l->start);
     s_fg_nraw = 0;
     s_fg_pc_valid = 0;
@@ -14478,6 +14544,16 @@ static int fg_on_present(uint16_t op, const uint8_t *p, uint32_t bytes, int stal
     }
     s_fg_last_n = n;
     if (n <= 0) return 0;
+    /* A frame that samples a display buffer (framebuffer feedback) has no
+     * in-between image: redrawn, the trail is read from the wrong frame and
+     * pulses between sharp and doubled. Its real frames show. */
+    if ((A->feedback || B->feedback) && !s_fg_force) {
+        s_fg_rejected++;
+        s_fg_rej_feedback++;
+        s_fg_reject_why = "samples a display buffer";
+        s_fg_last_n = 0;
+        return 0;
+    }
     /* Match the two frames' triangles. */
     const uint64_t m0 = rt_now_ns();
     /* Which frame is redrawn: the one the in-between camera sees more of.
@@ -14704,7 +14780,7 @@ int gl_renderer_frame_gen_json(char *out, int cap) {
         "\"trips_late\":%u,\"trips_backed_up\":%u,\"trips_behind\":%u,"
         "\"place_camera\":%u,\"place_object\":%u,\"place_neighbour\":%u,"
         "\"place_unchanged\":%u,\"skip_unplaced\":%llu,\"rp_older\":%llu,\"pz_scale\":%.4f,\"cam_angle_deg\":%.3f,\"cam_shift\":%.1f,"
-        "\"clamped\":%u,\"guessed\":%u,\"verdict_ok\":%d,\"rejected\":%llu,\"reject_why\":\"%s\",\"noplan_why\":\"%s\",\"rp_ms\":[%.3f,%.3f,%.3f],\"rp_zn\":%u,\"reprojected\":%llu,\"reproject_fallback\":%llu,\"reproject\":%d,\"np\":[%llu,%llu,%llu,%llu],\"end_ahead\":%llu,\"end_bp\":%llu,\"end_phase\":%llu,"
+        "\"clamped\":%u,\"guessed\":%u,\"verdict_ok\":%d,\"rejected\":%llu,\"rejected_feedback\":%llu,\"reject_why\":\"%s\",\"noplan_why\":\"%s\",\"rp_ms\":[%.3f,%.3f,%.3f],\"rp_zn\":%u,\"reprojected\":%llu,\"reproject_fallback\":%llu,\"reproject\":%d,\"np\":[%llu,%llu,%llu,%llu],\"end_ahead\":%llu,\"end_bp\":%llu,\"end_phase\":%llu,"
         "\"stretch_frames\":%llu,\"stretch_tris\":%llu,\"stretch_max\":%.1f,\"stretch_mode\":[%u,%u,%u],\"stretch_paired\":[%u,%u,%u],\"stretch_xy\":[%.1f,%.1f],\"stretch_flip\":%llu",
         s_fg_on, s_fg_on && s_rth_on && open, s_fg_force,
         (unsigned long long)s_fg_generated, (unsigned long long)s_fg_real_presents,
@@ -14730,7 +14806,7 @@ int gl_renderer_frame_gen_json(char *out, int cap) {
         sqrt(s_fg_fit.v[0].t[0] * s_fg_fit.v[0].t[0] + s_fg_fit.v[0].t[1] * s_fg_fit.v[0].t[1] +
              s_fg_fit.v[0].t[2] * s_fg_fit.v[0].t[2]),
         s_fg_fit.clamped, s_fg_fit.guessed, s_fg_fit.ok,
-        (unsigned long long)s_fg_rejected, s_fg_reject_why ? s_fg_reject_why : "",
+        (unsigned long long)s_fg_rejected, (unsigned long long)s_fg_rej_feedback, s_fg_reject_why ? s_fg_reject_why : "",
         s_fg_noplan_why ? s_fg_noplan_why : "",
         s_rp_t_snap, s_rp_t_z, s_rp_t_w, s_rp_zn,
         (unsigned long long)s_rp_frames, (unsigned long long)s_rp_fallback, s_fg_reproject,

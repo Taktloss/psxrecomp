@@ -216,8 +216,12 @@ newer frame's dial. `frame_gen` reports `reproject`, `reprojected`,
   frame. Vertices without a projection that are neither on a placed edge nor
   shared take their triangle's mean motion (`guessed` counts those over a
   1 px spread; 0 in R4 races once shared corners resolve).
-- A texture the frame drew earlier into its own displayed buffer is sampled
-  as the raw mirror holds it when the in-between frame is drawn.
+- Framebuffer feedback: a frame with a textured draw whose texels lie in a
+  display buffer (a motion trail blending the shown frame into the next, a
+  screen copied into a menu backdrop) is not generated (`rejected_feedback`,
+  `reject_why` "samples a display buffer"): redrawn, it would read the trail
+  from the wrong frame and pulse between sharp and doubled. Its real frames
+  show. Forced runs (fixtures) skip this, as the verdict.
 - Single-buffered games never flip, so nothing is generated.
 - Windowed high-resolution mode and depth24 frames are not generated.
 - HD texture replacements and dumping: generated frames draw with the same
@@ -230,7 +234,7 @@ newer frame's dial. `frame_gen` reports `reproject`, `reprojected`,
 `{"cmd":"frame_gen"}` (not a sync point): generated / real presents, flips,
 dups, plan (`last_n`, `slots`), costs (`real_ms`, `gen_ms`, `swap_ms`), last
 camera fit (`views`, `pairs`, `inliers`, `place_*`, `cam_angle_deg`,
-`cam_shift`), verdict (`verdict_ok`, `rejected`, `reject_why`), breaker,
+`cam_shift`), verdict (`verdict_ok`, `rejected`, `rejected_feedback`, `reject_why`), breaker,
 ceiling, last hold, total swaps.
 
 `stretch_frames`, `stretch_tris`, `stretch_max`, `stretch_mode`,
