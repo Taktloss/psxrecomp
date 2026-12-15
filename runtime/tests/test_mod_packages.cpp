@@ -794,6 +794,65 @@ int main() {
     }
     fs::remove_all(root / "installed/default-resource.mod", ec);
     {
+        /* A package may ship its own verified file: a hidden, required
+         * resource whose package-relative default carries size and sha256.
+         * The plan holds the verified bytes; a changed or missing shipped
+         * file blocks launch instead of silently falling back. */
+        const fs::path shipped_root = root / "installed/shipped-media.mod/1.0.0";
+        std::vector<uint8_t> asset(5000);
+        for (size_t i = 0; i < asset.size(); ++i) asset[i] = (uint8_t)(i * 7 + 3);
+        write_bytes(shipped_root / "assets/A.GT", asset);
+        const std::string asset_sha = sha256_hex(asset);
+        write_text(shipped_root / "manifest.toml",
+                   "format_version = 11\n"
+                   "id = \"shipped-media.mod\"\n"
+                   "version = \"1.0.0\"\n"
+                   "name = \"Shipped Media\"\n"
+                   "resolver = \"declarative\"\n"
+                   "[[target]]\n"
+                   "game_id = \"SLUS-TEST\"\n"
+                   "[[feature]]\n"
+                   "id = \"circuit-a\"\n"
+                   "name = \"Circuit A\"\n"
+                   "default_enabled = true\n"
+                   "[[resource]]\n"
+                   "feature = \"circuit-a\"\n"
+                   "id = \"gt\"\n"
+                   "label = \"Strecke\"\n"
+                   "format = \"file\"\n"
+                   "size = 5000\n"
+                   "sha256 = \"" + asset_sha + "\"\n"
+                   "default = \"assets/A.GT\"\n"
+                   "hidden = true\n"
+                   "required = true\n");
+        ModPackageManager shipped(root);
+        check(shipped.scan(&error) && shipped.scan_errors().empty(),
+              "a shipped verified resource must parse");
+        ModResolution shipped_plan = shipped.resolve("SLUS-TEST");
+        size_t shipped_count = 0;
+        const ModResolution::Resource* shipped_res = nullptr;
+        for (const auto& r : shipped_plan.resources)
+            if (r.package_id == "shipped-media.mod") { ++shipped_count; shipped_res = &r; }
+        check(shipped_plan.ok && shipped_count == 1 && shipped_res &&
+                  shipped_res->id == "gt" && shipped_res->bytes &&
+                  shipped_res->bytes->size() == 5000 &&
+                  *shipped_res->bytes == asset && shipped_res->sha256 == asset_sha,
+              "a shipped verified resource must enter the plan with its bytes");
+        auto tampered = asset;
+        tampered[100] ^= 1;
+        write_bytes(shipped_root / "assets/A.GT", tampered);
+        ModResolution tampered_plan = shipped.resolve("SLUS-TEST");
+        bool names_gt = false;
+        for (const auto& e : tampered_plan.errors)
+            if (e.find("circuit-a: gt:") != std::string::npos) names_gt = true;
+        check(!tampered_plan.ok && names_gt,
+              "a changed shipped file must block launch and name the resource");
+        fs::remove(shipped_root / "assets/A.GT", ec);
+        check(!shipped.resolve("SLUS-TEST").ok,
+              "a missing shipped file must block launch");
+        fs::remove_all(root / "installed/shipped-media.mod", ec);
+    }
+    {
         const fs::path unsafe_root = root / "unsafe-default";
         write_text(unsafe_root / "installed/unsafe.mod/1.0.0/manifest.toml",
                    "format_version = 5\n"

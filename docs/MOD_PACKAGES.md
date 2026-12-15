@@ -1014,11 +1014,32 @@ beside its manifest. It is used while the player has selected nothing, so a
 required resource with a default resolves out of the box; a selected path
 always wins, and clearing the selection restores the default. The default
 must be a safe relative path inside the package (no absolute paths or `..`)
-and cannot be combined with verified media (`size`/`sha256`), `input_only`
-or `shared_source`. At resolve time it counts only when it exists with the
-resource's kind (folder or file) and its real path, symlinks resolved, stays
-inside the package; otherwise the resource is unset (a required one blocks
-launch).
+and cannot be combined with `input_only` or `shared_source`. At resolve time
+it counts only when it exists with the resource's kind (folder or file) and
+its real path, symlinks resolved, stays inside the package; otherwise the
+resource is unset (a required one blocks launch).
+
+A `format = "file"` default may carry verified-media identity (`size` and
+`sha256`, format 8+): the package ships its own verified file. The plan then
+holds the verified bytes (`psx_mod_current_resource_bytes`, netplay content
+negotiation), exactly as for a selected donor file, and a shipped file that is
+missing or no longer matches size and hash blocks launch with an error naming
+the resource; nothing falls back silently. With `hidden = true` (format 9+)
+the launcher shows no picker for it:
+
+```toml
+format_version = 11
+[[resource]]
+feature = "circuit-a"
+id = "gt"
+label = "Track"
+format = "file"
+size = 5000
+sha256 = "<64 lowercase hexadecimal digits>"
+default = "assets/A.GT"
+hidden = true
+required = true
+```
 
 
 Format 8 adds engine-verified donor media to the same picker and state format:
