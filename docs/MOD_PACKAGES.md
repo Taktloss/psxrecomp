@@ -1292,7 +1292,8 @@ A host-only plugin never touches guest execution: it sets host presentation,
 audio output or host-tool state from its activation (and option-changed)
 callbacks only. Its feature may also own local `format = "file"` and
 `format = "directory"` resources (for example a post-effect preset or a texture
-pack). Other plugins, patches, overlays, prepared
+pack); a match does not ask for their size or SHA-256, since they are not part of
+the shared plan. Other plugins, patches, overlays, prepared
 resources and `[[requirement]]` entries are rejected;
 such a feature is host-only (`ModFeature::host_only`). Then:
 

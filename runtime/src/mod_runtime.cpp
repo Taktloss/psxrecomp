@@ -2289,11 +2289,14 @@ static std::string& session_plan_fp() {
 }
 
 /* resolve() hashes and snapshots declared media before returning it. Only
- * that form has a path-independent identity; loose folders/files do not. */
+ * that form has a path-independent identity; loose folders/files do not.
+ * A host-only feature's files are the player's own and no part of the shared
+ * plan, so they need none. */
 static bool netplay_resources_verified(const ModResolution& plan,
                                        std::string* error = nullptr) {
     for (const auto& resource : plan.resources) {
         if (resource.bytes && resource.sha256.size() == 64) continue;
+        if (mod_runtime_feature_host_only(resource.package_id, resource.feature_id)) continue;
         if (error) *error = resource.package_id + "/" + resource.feature_id +
             ": netplay requires a verified size and SHA-256 for resource " +
             resource.id;

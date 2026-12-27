@@ -1923,16 +1923,24 @@ int main(int argc, char** argv) {
         write_text(host_root / "packages/look.test/1.0.0/manifest.toml",
             "format_version = 11\nid = \"look.test\"\nversion = \"1.0.0\"\nname = \"Look\"\n"
             "[[target]]\ngame_id = \"READER\"\n[[feature]]\nid = \"look\"\nname = \"Look\"\n"
-            "[[plugin]]\nfeature = \"look\"\nid = \"host.only.look\"\nnetplay = \"host_only\"\n");
+            "[[plugin]]\nfeature = \"look\"\nid = \"host.only.look\"\nnetplay = \"host_only\"\n"
+            /* A folder the player chose has no hash and never will: it must
+             * not keep the player's own look out of a match (HD Textures). */
+            "[[resource]]\nfeature = \"look\"\nid = \"pack\"\nlabel = \"Pack\"\n"
+            "format = \"directory\"\nrequired = true\n");
+        const auto look_pack = root / "host-only-pack";
+        std::filesystem::create_directories(look_pack);
         write_text(host_root / "packages/plain.test/1.0.0/manifest.toml",
             "format_version = 5\nid = \"plain.test\"\nversion = \"1.0.0\"\nname = \"Plain\"\n"
             "[[target]]\ngame_id = \"READER\"\n[[feature]]\nid = \"active\"\nname = \"Active\"\n"
             "[[plugin]]\nfeature = \"active\"\nid = \"host.only.plain\"\n");
+        const std::string look_on =
+            "[[feature]]\npackage_id = \"look.test\"\nid = \"look\"\nenabled = true\n"
+            "[feature.resources]\npack = \"" + look_pack.generic_string() + "\"\n";
         const std::string both =
-            "format_version = 2\n[[feature]]\npackage_id = \"look.test\"\nid = \"look\"\nenabled = true\n"
+            "format_version = 2\n" + look_on +
             "[[feature]]\npackage_id = \"plain.test\"\nid = \"active\"\nenabled = true\n";
-        const std::string look_only =
-            "format_version = 2\n[[feature]]\npackage_id = \"look.test\"\nid = \"look\"\nenabled = true\n";
+        const std::string look_only = "format_version = 2\n" + look_on;
         PSXRecompV4::mod_runtime_end_netplay(); test_match_caps = {};
         write_text(host_root / "state.toml", both);
         check(PSXRecompV4::mod_runtime_initialize(host_root, "READER", 0, {}, &error),
