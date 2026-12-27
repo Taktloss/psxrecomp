@@ -3739,6 +3739,13 @@ extern "C" int psx_mod_set_hd_texture_dump(int enabled) {
     return 1;
 }
 
+extern "C" int psx_mod_set_hd_texture_enlarge(int factor) {
+    GpuHdTextureDiag info{};
+    gpu_hd_textures_get_diag(&info);
+    if (!info.root || !info.root[0] || (factor != 0 && factor != 2 && factor != 4)) return 0;
+    return gpu_hd_textures_set_enlarge(factor);
+}
+
 extern "C" int psx_mod_reload_hd_texture_pack(void) {
     char error[512] = "";
     const int ok = gpu_hd_textures_reload(error, sizeof(error));

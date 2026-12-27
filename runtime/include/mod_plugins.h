@@ -570,6 +570,9 @@ int psx_mod_set_hd_texture_pack(const char* resource_id,
                                 int replacements_enabled, int dump_enabled);
 /* Emulation-thread controls for an already configured pack. */
 int psx_mod_set_hd_texture_dump(int enabled);
+/* Enlarge the game's own textures while playing where no pack file matches
+ * (OpenGL): 0 off, 2 or 4. Needs a configured pack; it starts at 0. */
+int psx_mod_set_hd_texture_enlarge(int factor);
 int psx_mod_reload_hd_texture_pack(void);
 /* Read-only canonical media verified by the engine for this plugin's owning
  * package/feature. The pointer lives until the committed plan is replaced or

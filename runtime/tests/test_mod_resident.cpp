@@ -50,6 +50,7 @@ extern "C" void psx_ram_reset_size_request(void) {}
 extern "C" void gpu_hd_textures_shutdown(void) {}
 extern "C" int gpu_hd_textures_configure(const char*, int, int, char*, size_t) { return 1; }
 extern "C" void gpu_hd_textures_set_dump_enabled(int) {}
+extern "C" int gpu_hd_textures_set_enlarge(int) { return 1; }
 extern "C" int gpu_hd_textures_active(void) { return 1; }
 extern "C" void gpu_hd_textures_get_diag(GpuHdTextureDiag* out) { *out = {}; }
 extern "C" int gpu_hd_textures_reload(char*, size_t) { return 1; }

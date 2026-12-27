@@ -1,9 +1,9 @@
-format_version = 5
+format_version = 11
 id = "psx.enhancement.hd-textures"
 version = "1.0.0"
-name = "HD Texture Packs"
+name = "HD Textures"
 author = "psxrecomp"
-description = "Load compatible DuckStation PNG/JPEG/WebP packs with OpenGL or capture originals during gameplay. Exit the game to finish capture PNGs. No artwork is bundled."
+description = "Sharper textures with OpenGL: the game's own textures are enlarged on this computer while you play, and image packs you install replace them. Nothing is saved or bundled. In netplay each player keeps their own choice."
 resolver = "declarative"
 save_compatibility = "shared"
 
@@ -12,10 +12,11 @@ game_id = "*"
 
 [[feature]]
 id = "hd-textures"
-name = "HD Texture Packs"
-description = "Disabled by default. Install PNG/JPEG/WebP artwork in replacements, or enable Dump textures to collect originals. Exit the game to finish capture PNGs in dumps. Options apply on Play. OpenGL displays replacements; other backends retain original artwork."
+name = "HD Textures"
+description = "Disabled by default. Needs OpenGL. Enlarges the game's own textures while you play; no files are needed. You can also install PNG/JPEG/WebP artwork in replacements, or enable Dump textures to collect originals. Exit the game to finish capture PNGs in dumps. Options apply on Play. OpenGL displays replacements; other backends retain original artwork."
 group = "Visual"
 default_enabled = false
+quick = true
 
 [[resource]]
 feature = "hd-textures"
@@ -24,6 +25,26 @@ label = "Texture pack folder"
 description = "The launcher creates mods/texture-packs/<game-id> beside the executable on first use. Open folder to add replacement images or read captured originals; Change folder selects another compatible pack or empty directory."
 format = "directory"
 required = true
+
+[[option]]
+feature = "hd-textures"
+id = "enlarge"
+label = "Enlarge while playing"
+description = "Sharpen textures that have no image in replacements. A new scene shows its original textures for a moment. 4x looks best; use 2x or Off if the game runs slowly."
+type = "choice"
+default = "4x"
+
+[[option.choice]]
+value = "off"
+label = "Off"
+
+[[option.choice]]
+value = "2x"
+label = "2x"
+
+[[option.choice]]
+value = "4x"
+label = "4x"
 
 [[option]]
 feature = "hd-textures"
@@ -44,3 +65,4 @@ default = "false"
 [[plugin]]
 feature = "hd-textures"
 id = "psx.hd-textures"
+netplay = "host_only"

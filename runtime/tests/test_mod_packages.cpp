@@ -2547,6 +2547,8 @@ int main() {
             "[[option.choice]]\nvalue = \"b\"\nlabel = \"B\"\n"
             "[[resource]]\nfeature = \"look\"\nid = \"shader\"\nlabel = \"Shader\"\n"
             "format = \"file\"\nrequired = false\n"
+            "[[resource]]\nfeature = \"look\"\nid = \"pack\"\nlabel = \"Pack\"\n"
+            "format = \"directory\"\nrequired = false\n"
             "[[plugin]]\nfeature = \"look\"\nid = \"test.look\"\nnetplay = \"host_only\"\n");
         write_text(folder / "packages/sim.mod/1.0.0/manifest.toml",
             head("sim.mod", 11) +
@@ -2586,6 +2588,12 @@ int main() {
         check(local_shader.ok && local_shader.resources.size() == 1 &&
               local_shader.fingerprint == base.fingerprint,
               "a host shader is available to its plugin without changing netplay identity");
+        fs::create_directories(folder / "local-pack");
+        check(host.set_feature_resource_path("look.mod", "look", "pack", folder / "local-pack", &error), error.c_str());
+        const auto local_pack = host.resolve("SLUS-TEST");
+        check(local_pack.ok && local_pack.resources.size() == 2 &&
+              local_pack.fingerprint == base.fingerprint,
+              "a host folder is available to its plugin without changing netplay identity");
         check(host.set_feature_enabled("sim.mod", "sim", false, &error), error.c_str());
         check(host.resolve("SLUS-TEST").fingerprint != base.fingerprint,
               "an ordinary plugin feature still changes the fingerprint");

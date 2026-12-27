@@ -2805,13 +2805,14 @@ bool ModPackageManager::read_manifest(const fs::path& path, ModPackage& out,
             const bool prepared_resource = std::any_of(out.resources.begin(), out.resources.end(),
                 [&](const ModResource& resource) {
                     return resource.feature_id == feature.id &&
-                           (resource.format != "file" || resource.input_only);
+                           ((resource.format != "file" && resource.format != "directory" &&
+                             resource.format != "folder") || resource.input_only);
                 });
             if (other_plugin || owns(out.patches) || owns(out.overlays) ||
                 prepared_resource || owns(out.requirements))
                 throw std::runtime_error(
                     "feature " + feature.id + ": a netplay = \"host_only\" plugin's "
-                    "feature may contribute only host_only plugins and local files");
+                    "feature may contribute only host_only plugins and local files or folders");
             feature.host_only = true;
         }
         return true;

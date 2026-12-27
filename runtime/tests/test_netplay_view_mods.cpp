@@ -40,6 +40,7 @@ extern "C" void gpu_hd_textures_shutdown(void) {}
 extern "C" int gpu_hd_textures_configure(const char*, int, int, char*, size_t) { return 0; }
 extern "C" void gpu_hd_textures_get_diag(GpuHdTextureDiag* out) { *out = {}; }
 extern "C" void gpu_hd_textures_set_dump_enabled(int) {}
+extern "C" int gpu_hd_textures_set_enlarge(int) { return 1; }
 extern "C" int gpu_hd_textures_reload(char*, size_t) { return 0; }
 /* sio.c's environment (as in test_sio_jogcon_protocol.c). */
 extern "C" {

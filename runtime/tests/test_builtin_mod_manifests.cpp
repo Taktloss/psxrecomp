@@ -61,6 +61,8 @@ int main(int argc, char** argv) {
             "psx.internal-resolution", {{"resolution", "4x"}, {"minimum", "default"}, {"supersample", "default"}, {"dynamic_resolution", "default"}}}},
         {"psx.enhancement.post-processing", {"post-processing", "psx.post-processing",
             {{"antialiasing", "default"}, {"bloom", "default"}, {"bloom_strength", "25"}, {"shader", "default"}}}},
+        {"psx.enhancement.hd-textures", {"hd-textures", "psx.hd-textures",
+            {{"enlarge", "4x"}, {"replacements", "true"}, {"dump", "false"}}}},
     };
     bool saw_debug_server = false;
     for (const auto& entry : fs::recursive_directory_iterator(root)) {
@@ -129,6 +131,15 @@ int main(int argc, char** argv) {
                 check(d != want.defaults.end() && option.default_value == d->second,
                       who + option.id + " defaults to its documented value");
             }
+        }
+        if (package.id == "psx.enhancement.hd-textures") {
+            check(!package.features.empty() && package.features[0].quick,
+                  "HD Textures is offered on the launcher's start page");
+            const ModOption& option = package.options[0];
+            check(option.id == "enlarge" && option.choices.size() == 3 &&
+                      option.choices[0].value == "off" && option.choices[1].value == "2x" &&
+                      option.choices[2].value == "4x",
+                  "HD Textures offers Off, 2x and 4x first");
         }
         /* Internal Resolution offers Game default and exactly the runtime's
          * preset vocabulary (internal_resolution.h), Auto included, and every

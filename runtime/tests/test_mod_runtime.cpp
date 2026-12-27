@@ -134,7 +134,7 @@ extern "C" void psx_ram_reset_size_request(void) {}
 static int hd_shutdown_calls, hd_configure_calls, hd_dump_value;
 static int hud_calls;
 static void old_session_hud(int, int, void*) { ++hud_calls; }
-static int hd_replacements_value, hd_reload_calls;
+static int hd_replacements_value, hd_reload_calls, hd_enlarge_value = -1;
 static std::string hd_root;
 extern "C" void gpu_hd_textures_shutdown(void) { ++hd_shutdown_calls; hd_root.clear(); }
 extern "C" int gpu_hd_textures_configure(const char* root, int replacements, int dump,
@@ -145,6 +145,7 @@ extern "C" int gpu_hd_textures_configure(const char* root, int replacements, int
     hd_dump_value = dump;
     return 1;
 }
+extern "C" int gpu_hd_textures_set_enlarge(int factor) { hd_enlarge_value = factor; return 1; }
 extern "C" void gpu_hd_textures_set_dump_enabled(int enabled) {
     hd_dump_value = enabled;
 }
@@ -156,13 +157,9 @@ extern "C" void gpu_hd_textures_get_diag(GpuHdTextureDiag* out) {
     out->root = hd_root.c_str();
 }
 extern "C" int gpu_hd_textures_reload(char*, size_t) { ++hd_reload_calls; return 1; }
-static void test_hd_activation(void) {
-    char replacements[16], dump[16];
-    if (!psx_mod_current_option_value("replacements", replacements, sizeof(replacements)) ||
-        !psx_mod_current_option_value("dump", dump, sizeof(dump))) { ++failures; return; }
-    if (!psx_mod_set_hd_texture_pack("pack", std::string(replacements) == "true",
-                                    std::string(dump) == "true")) ++failures;
-}
+/* The framework's own psx.hd-textures plugin, registered again below because
+ * the fixture clears the registry. */
+#include "../src/mod_builtin_hd_textures.c"
 extern "C" void psx_projection_reset_session(void) {}
 extern "C" void gpu_ws_set_native_scene_predicate(int (*)(void)) {}
 extern "C" int psx_ws_x_margin(void) { return 0; }
@@ -2126,7 +2123,7 @@ int main(int argc, char** argv) {
         write_text(hd_mods / "state.toml",
             "format_version = 2\n[[feature]]\npackage_id = \"runtime.hd\"\n"
             "id = \"textures\"\nenabled = true\n[feature.values]\ndump = \"true\"\n");
-        check(psx_mod_register_activation_plugin("psx.hd-textures", test_hd_activation),
+        check(psx_mod_register_activation_plugin("psx.hd-textures", builtin_hd_textures_activate),
               "HD activation plugin registers");
         check(PSXRecompV4::mod_runtime_initialize(hd_mods, "SCUS-94236", 0, {}, &error),
               "HD mods initialize");
@@ -2140,6 +2137,9 @@ int main(int argc, char** argv) {
         check(hd_shutdown_calls == shutdown_before + 1 && hd_configure_calls == 1 &&
                   hd_root == expected.string() && hd_replacements_value == 1 && hd_dump_value == 1,
               "HD activation clears previous session and reads owning committed options");
+        check(hd_enlarge_value == 0, "a manifest without the enlarge option keeps enlarging off");
+        check(!psx_mod_set_hd_texture_enlarge(3) && hd_enlarge_value == 0,
+              "only 0, 2 and 4 are enlarge factors");
         char value[16] = "old";
         check(!psx_mod_current_option_value("dump", value, sizeof(value)) && value[0] == '\0',
               "owning option context does not escape the trusted callback");
@@ -2168,6 +2168,26 @@ int main(int argc, char** argv) {
               "chosen Unicode pack path resolves and persists through commit");
         mod_runtime_activate_plugins();
         check(hd_root == custom.generic_u8string(), "renderer receives the chosen folder as UTF-8");
+        const fs::path enlarge_mods = root / "hd-enlarge-mods";
+        std::ifstream hd_manifest(hd_mods / "bundled" / "runtime.hd" / "1.0.0" / "manifest.toml");
+        write_text(enlarge_mods / "bundled" / "runtime.hd" / "1.0.0" / "manifest.toml",
+            std::string(std::istreambuf_iterator<char>(hd_manifest), {}) +
+            "[[option]]\nfeature = \"textures\"\nid = \"enlarge\"\nlabel = \"Enlarge\"\n"
+            "type = \"choice\"\ndefault = \"4x\"\n"
+            "[[option.choice]]\nvalue = \"off\"\nlabel = \"Off\"\n"
+            "[[option.choice]]\nvalue = \"2x\"\nlabel = \"2x\"\n"
+            "[[option.choice]]\nvalue = \"4x\"\nlabel = \"4x\"\n");
+        for (const auto& [chosen, factor] : {std::pair<const char*, int>{"off", 0}, {"2x", 2}, {"4x", 4}, {"", 4}}) {
+            write_text(enlarge_mods / "state.toml",
+                "format_version = 2\n[[feature]]\npackage_id = \"runtime.hd\"\n"
+                "id = \"textures\"\nenabled = true\n" +
+                (*chosen ? "[feature.values]\nenlarge = \"" + std::string(chosen) + "\"\n" : std::string()));
+            check(PSXRecompV4::mod_runtime_initialize(enlarge_mods, "SCUS-94236", 0, {}, &error) &&
+                      PSXRecompV4::mod_runtime_commit(stock_path, &error), error.c_str());
+            hd_enlarge_value = -1;
+            mod_runtime_activate_plugins();
+            check(hd_enlarge_value == factor, "the enlarge choice reaches the renderer");
+        }
         check(PSXRecompV4::mod_runtime_initialize(hd_mods, "SCUS-94236", 0, {}, &error) &&
                   PSXRecompV4::mod_runtime_commit(stock_path, &error),
               "committed Unicode pack path reloads without corruption");

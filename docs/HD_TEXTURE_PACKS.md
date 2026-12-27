@@ -1,6 +1,7 @@
 # HD texture packs
 
-The **HD Texture Packs** mod loads compatible DuckStation PNG/JPEG/WebP images and can
+The **HD Textures** mod enlarges the game's own textures while you play, loads
+compatible DuckStation PNG/JPEG/WebP images and can
 dump original textures encountered during gameplay. It is disabled by default.
 Use **OpenGL** to display replacements. Software and Vulkan can collect dumps
 but continue to display the original artwork. Tomba USA (`SCUS-94236`) is the
@@ -17,9 +18,31 @@ directory. It includes no original game artwork or dumps and remains opt-in.
 Copy its `mods` folder into the game's writable directory, then enable the mod
 and select OpenGL to see the example title textures.
 
+## Enlarge while playing
+
+**Enlarge while playing** (Off, 2x, 4x; default 4x) needs no files. With OpenGL,
+a worker thread enlarges each texture area the game draws once it has been still
+for four frames; until then the original is shown. A file in `replacements`
+always wins over an enlarged texture.
+
+- Only the used rectangle of a texture page and palette is enlarged, so
+  neighbours in the same page never bleed in. Transparent, semi-transparent and
+  opaque texels are never mixed.
+- An area that keeps changing (three times within 100 frames) and 15-bit pages
+  (movies, captured pictures) keep the original.
+- Results live in memory only: nothing is written to disk, native VRAM or save
+  states. Enlarged textures share the replacement texture cache
+  (`PSX_HD_GL_CACHE_MIB`, default 2048).
+- As with any HD texture, native VRAM is rasterized on the CPU as well, which
+  costs some main-thread time in every frame.
+- The mod is `netplay = "host_only"`: each player's own choice in a match.
+
+A title manifest that uses `psx.hd-textures` without an `enlarge` choice option
+never enlarges.
+
 ## Install a pack
 
-1. Open the launcher's **Mods** page and enable **HD Texture Packs**.
+1. Open the launcher's **Mods** page and enable **HD Textures**.
 2. Under **Texture pack folder**, click **Open folder**. On first use the
    launcher creates `mods/texture-packs/<game-id>` beside the executable, with
    empty `replacements` and `dumps` directories.
@@ -36,7 +59,7 @@ beside it. Keep editable packs outside `mods/bundled`, which builds regenerate.
 
 ## Dump and edit textures
 
-1. Enable **HD Texture Packs**, disable **Load replacements**, and enable
+1. Enable **HD Textures**, disable **Load replacements**, and enable
    **Dump textures**.
 2. Click **Play** and visit the scenes you want to capture. The runtime collects
    the used area of each texture source across its lifetime and publishes
@@ -101,11 +124,13 @@ for the exact supported filenames, hashing, alpha behavior, and limitations.
 Development builds expose the [TCP `hd_textures` command](TCP_COMMANDS.md).
 It reports the selected root, switches, backend support, pack size, and matched,
 ready, and applied draw counts. Optional integer fields `replacements: 0|1`,
-`dump: 0|1`, and `reload: 1` control an already configured pack during a test
+`dump: 0|1`, `enlarge: 0|2|4`, and `reload: 1` control an already configured pack during a test
 session. `pending_dump_sources` counts sources with capture usage awaiting
 publication; `dumped_textures` counts queued PNG jobs, which can precede files
 appearing. Exit the game to finish capture. Use `present_shot` to capture the composed OpenGL window; native VRAM
 screenshots retain the original artwork.
+The `auto_*` fields count enlarged textures: queued, finished, ready, held back
+(changing too often), bytes in memory, and draws that used one.
 Cache counters report composition hits/builds/pixels, GL uploads/evictions,
 decoded images/evictions, and decoded bytes. Repeated builds and uploads in a
 stationary scene indicate cache pressure rather than one-time pack loading.

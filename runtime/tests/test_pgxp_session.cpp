@@ -83,6 +83,7 @@ extern "C" void gpu_hd_textures_shutdown(void) {}
 extern "C" int gpu_hd_textures_configure(const char*, int, int, char*, size_t) { return 0; }
 extern "C" int gpu_hd_textures_reload(char*, size_t) { return 0; }
 extern "C" void gpu_hd_textures_set_dump_enabled(int) {}
+extern "C" int gpu_hd_textures_set_enlarge(int) { return 1; }
 extern "C" void gpu_hd_textures_get_diag(GpuHdTextureDiag* out) { *out = GpuHdTextureDiag{}; }
 extern "C" void gte_geometry_correction_set(int enabled) { g_geometry = enabled; }
 extern "C" void gpu_texture_correction_set(int enabled) { g_texture = enabled; }
