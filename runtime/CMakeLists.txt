@@ -1002,6 +1002,11 @@ if(BUILD_TESTING)
     target_link_libraries(duckstation_texture_pack_test PRIVATE Threads::Threads)
     target_link_libraries(duckstation_texture_pack_test PRIVATE psx_texture_image_decode)
     add_test(NAME duckstation_texture_pack_test COMMAND duckstation_texture_pack_test)
+    add_executable(hd_texture_enlarge_test
+        tests/test_hd_texture_enlarge.cpp
+        src/hd_texture_enlarge.cpp)
+    target_include_directories(hd_texture_enlarge_test PRIVATE include)
+    add_test(NAME hd_texture_enlarge_test COMMAND hd_texture_enlarge_test)
     add_executable(texture_image_decode_test tests/test_texture_image_decode.cpp)
     target_link_libraries(texture_image_decode_test PRIVATE psx_texture_image_decode)
     add_test(NAME texture_image_decode_test COMMAND texture_image_decode_test
