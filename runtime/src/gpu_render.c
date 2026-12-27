@@ -94,8 +94,11 @@ static void hd_note(int op, int x, int y, int w, int h, const uint16_t *words) {
     if (g_b->hd_texture_note) { g_b->hd_texture_note(op, x, y, w, h, 0, 0); return; }
     if (op == GR_HD_NOTE_TRACK_UPLOAD) gpu_hd_textures_track_upload(x, y, w, h, words);
     else if (op == GR_HD_NOTE_BEGIN_UPLOAD) gpu_hd_textures_begin_upload(x, y, w, h);
+    else if (op == GR_HD_NOTE_FRAME) gpu_hd_textures_frame();
     else gpu_hd_textures_invalidate(x, y, w, h);
 }
+
+void gr_hd_texture_frame(void) { hd_note(GR_HD_NOTE_FRAME, 0, 0, 0, 0, NULL); }
 
 /* Residency describes guest native words, so any draw/copy which can touch
  * an upload ends its identity. Run after submission: an overlapping texture

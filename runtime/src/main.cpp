@@ -10480,6 +10480,7 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
 /* Render thread: start once, then close every frame (after its present,
  * before pacing, so the render thread draws while the guest waits). */
 static void render_thread_vblank(void) {
+    gr_hd_texture_frame();
 #ifndef PSX_SDL_NO_RENDER
     if (!g_render_thread) return;
     if (!s_render_thread_tried) {

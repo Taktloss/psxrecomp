@@ -3716,6 +3716,10 @@ typedef struct HdGlTexture {
 } HdGlTexture;
 static HdGlTexture s_hd_gl_cache[HD_GL_CACHE_CAP];
 static size_t s_hd_gl_cache_bytes;
+/* Textures enlarged while playing become ready in bursts (a level appears):
+ * the rest of a burst waits for the next frames, drawn as original. */
+#define HD_AUTO_UPLOAD_PER_FRAME (8u * 1024u * 1024u)
+static size_t s_hd_auto_upload_bytes;
 static uint64_t s_hd_gl_cache_clock;
 static int16_t s_hd_gl_hint[HD_GL_HINTS];   /* slot + 1, 0 = none */
 static unsigned hd_gl_hint_of(uint64_t key, uint64_t generation) {
@@ -3769,6 +3773,10 @@ static GLuint hd_gl_texture(const GpuHdTextureImage* image) {
         return 0;
     size_t bytes = (size_t)image->stride * image->height;
     if (bytes > HD_GL_CACHE_BUDGET) return 0;
+    if ((image->cache_key >> 62) == 1u) {   /* hd_texture_auto.h */
+        if (s_hd_auto_upload_bytes && s_hd_auto_upload_bytes + bytes > HD_AUTO_UPLOAD_PER_FRAME) return 0;
+        s_hd_auto_upload_bytes += bytes;
+    }
     while (free_slot < 0 || s_hd_gl_cache_bytes + bytes > HD_GL_CACHE_BUDGET) {
         int oldest = -1;
         for (int i = 0; i < HD_GL_CACHE_CAP; ++i)
@@ -14951,6 +14959,7 @@ static void hd_note_exec(int op, int x, int y, int w, int h, int sx, int sy) {
     case GR_HD_NOTE_BEGIN_UPLOAD: gpu_hd_textures_begin_upload(x, y, w, h); break;
     case GR_HD_NOTE_BEGIN_COPY:   gpu_hd_textures_begin_copy(sx, sy, x, y, w, h); break;
     case GR_HD_NOTE_END_COPY:     gpu_hd_textures_end_copy(); break;
+    case GR_HD_NOTE_FRAME:        s_hd_auto_upload_bytes = 0; gpu_hd_textures_frame(); break;
     default:                      gpu_hd_textures_invalidate(x, y, w, h); break;
     }
 }

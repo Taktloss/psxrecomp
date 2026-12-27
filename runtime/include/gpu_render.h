@@ -123,6 +123,8 @@ void gr_vram_upload_set_open(int open);
 void gr_vram_write(int x, int y, uint16_t pixel);
 uint16_t gr_vram_read(int x, int y);
 void gr_vram_transfer_in(int x, int y, int w, int h, const uint16_t *data);
+/* A guest frame ends: the clock of textures enlarged while playing. */
+void gr_hd_texture_frame(void);
 void gr_vram_transfer_out(int x, int y, int w, int h, uint16_t *data);
 
 /* Draw area / offset */
@@ -251,7 +253,8 @@ typedef struct GpuRenderBackend {
 
 enum { GR_HD_NOTE_INVALIDATE = 0, GR_HD_NOTE_TRACK_UPLOAD = 1,
        GR_HD_NOTE_BEGIN_UPLOAD = 2 /* GP0(A0) header: invalidate; payload streams */,
-       GR_HD_NOTE_BEGIN_COPY = 3, GR_HD_NOTE_END_COPY = 4 };
+       GR_HD_NOTE_BEGIN_COPY = 3, GR_HD_NOTE_END_COPY = 4,
+       GR_HD_NOTE_FRAME = 5 /* a guest frame ends */ };
 
 #ifdef __cplusplus
 }

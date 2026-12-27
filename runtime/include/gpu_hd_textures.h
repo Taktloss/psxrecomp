@@ -21,6 +21,13 @@ int gpu_hd_textures_validate_install(const char* input, const char* game_id,
 void gpu_hd_textures_shutdown(void);
 int gpu_hd_textures_reload(char* error, size_t capacity);
 void gpu_hd_textures_set_dump_enabled(int enabled);
+/* Enlarge textures no replacement file covers while the game runs: 2 or 4
+ * times, 0 = off. Works on the player's own native VRAM, on a worker thread
+ * and in memory only (hd_texture_auto.h). Needs a configured session; kept
+ * across a reload, off after a newly configured one. 1 on success. */
+int gpu_hd_textures_set_enlarge(int factor);
+/* One real guest frame has been drawn, in command order. */
+void gpu_hd_textures_frame(void);
 int gpu_hd_textures_replacements_enabled(void);
 int gpu_hd_textures_dump_enabled(void);
 int gpu_hd_textures_active(void);
@@ -34,6 +41,8 @@ typedef struct GpuHdTextureDiag {
     uint64_t composition_hits, composition_builds, composition_pixels;
     uint64_t gl_uploads, gl_evictions;
     uint64_t decoded_images, decode_evictions, decoded_bytes;
+    int enlarge;
+    uint64_t auto_queued, auto_enlarged, auto_ready, auto_held_back, auto_bytes, auto_draws;
 } GpuHdTextureDiag;
 void gpu_hd_textures_get_diag(GpuHdTextureDiag* out);
 void gpu_hd_textures_note_applied(void);
@@ -51,7 +60,8 @@ void gpu_hd_textures_set_vram(const uint16_t* vram);
  * private copy and gpu.c's array match at every hand-off); keeps residency. */
 void gpu_hd_textures_bind_vram(const uint16_t* vram);
 /* Smooth motion's generated frames replay real frames' draws for
- * presentation only: their queries never dump (renderer thread). */
+ * presentation only: their queries never dump or start enlarging (renderer
+ * thread). */
 void gpu_hd_textures_suppress_dumps(int on);
 /* Residency is hashed from the bound native VRAM after the write; words may
  * be NULL (a replayed upload whose payload already reached that VRAM). */
@@ -84,7 +94,7 @@ typedef struct GpuHdTextureImage {
     int32_t origin_u, origin_v;
     uint32_t source_width, source_height;
     /* 1: Beetle (native STP), 2: Duck non-ST, 3: Duck ST alpha encoding,
-     * 4: composed cutout/STP/opaque classes (alpha 0/128/255). */
+     * 4: composed or enlarged cutout/STP/opaque classes (alpha 0/128/255). */
     int alpha_mode;
     void* lease;
 } GpuHdTextureImage;

@@ -2,6 +2,7 @@
 #include "gpu_gl_renderer.h"
 #include "hd_texture_pack.h"
 #include "duckstation_texture_pack.h"
+#include "hd_texture_auto.h"
 
 #include <algorithm>
 #include <array>
@@ -31,6 +32,8 @@ constexpr size_t kMaxParts = 64;
  * beyond decodes on demand under the normal budget. */
 constexpr size_t kPreloadMaxBytes = size_t{512} * 1024u * 1024u;
 constexpr unsigned kPreloadThreads = 4;
+/* Enlarged pictures waiting for the GL cache; it owns them afterwards. */
+constexpr size_t kEnlargedBudget = size_t{64} * 1024u * 1024u;
 struct Composition {
     std::vector<uint64_t> signature;
     std::vector<uint8_t> rgba;
@@ -46,6 +49,9 @@ struct Session {
     bool dump = false;
     bool dump_failed = false;
     bool copy_pending = false;
+    int enlarge = 0;
+    std::unique_ptr<HdTextureAuto> enlarged;
+    bool active() const { return replacements || dump || enlarge; }
     std::vector<std::shared_ptr<Composition>> compositions;
     size_t composition_bytes = 0;
     uint64_t composition_clock = 0;
@@ -61,6 +67,7 @@ struct Lease {
     HdTexturePixels beetle{};
     DuckTexturePixels duck{};
     std::shared_ptr<Composition> composition;
+    std::shared_ptr<const std::vector<uint8_t>> enlarged;
     ~Lease() { hd_texture_pixels_release(&beetle); duck_texture_pixels_release(&duck); }
 };
 std::unique_ptr<Session> session;
@@ -332,7 +339,7 @@ extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
                 fail(error, capacity, dump_error); return 0;
             }
         }
-        if (session && (session->replacements || session->dump) && session->root == next->root) {
+        if (session && session->active() && session->root == next->root) {
             if (!duck_texture_pack_copy_tracking(next->duck, session->duck)) {
                 fail(error, capacity, "Could not preserve texture-upload tracking during reload."); return 0;
             }
@@ -352,7 +359,7 @@ extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
         }
         /* This also flushes all queued users before old replacement textures
          * and pixel leases may be destroyed. */
-        gl_renderer_set_hd_texture_mode(next->replacements || next->dump);
+        gl_renderer_set_hd_texture_mode(next->active());
         gl_renderer_clear_hd_texture_cache();
         session = std::move(next); ++generation;
         DuckTexturePackInfo info{};
@@ -382,8 +389,32 @@ extern "C" void gpu_hd_textures_shutdown(void) {
 extern "C" int gpu_hd_textures_reload(char* error, size_t capacity) {
     if (!session) { fail(error, capacity, "No texture-pack session is active."); return 0; }
     const std::string root = session->root;
-    return gpu_hd_textures_configure(root.c_str(), session->replacements, session->dump, error, capacity);
+    const int enlarge = session->enlarge;
+    return gpu_hd_textures_configure(root.c_str(), session->replacements, session->dump, error, capacity) &&
+           gpu_hd_textures_set_enlarge(enlarge);
 }
+namespace {
+uint32_t enlarged_width, enlarged_height;   /* unused: only residency matters */
+bool enlarged_on_gpu(uint64_t key) {
+    return gl_renderer_hd_texture_cached(key, generation, &enlarged_width, &enlarged_height) != 0;
+}
+}
+extern "C" int gpu_hd_textures_set_enlarge(int factor) {
+    if (!session || (factor != 0 && factor != 2 && factor != 4)) return 0;
+    if (session->enlarge == factor) return 1;
+    std::unique_ptr<HdTextureAuto> next;
+    try {
+        if (factor) next = std::make_unique<HdTextureAuto>(factor, kEnlargedBudget, enlarged_on_gpu);
+    } catch (const std::exception&) { return 0; }
+    /* Quiesces the GL render thread, which looks textures up. */
+    gl_renderer_clear_hd_texture_cache();
+    if (factor && !session->active()) gpu_hd_textures_reset_tracking();
+    session->enlarge = factor;
+    session->enlarged = std::move(next);
+    gl_renderer_set_hd_texture_mode(session->active());
+    return 1;
+}
+extern "C" void gpu_hd_textures_frame(void) { if (session && session->enlarged) session->enlarged->frame(); }
 extern "C" void gpu_hd_textures_set_dump_enabled(int enabled) {
     if (!session || session->dump == (enabled != 0)) return;
     /* The render thread may be dumping (dump_draw) or tracking residency. */
@@ -395,13 +426,13 @@ extern "C" void gpu_hd_textures_set_dump_enabled(int enabled) {
             session->dump_error = error; session->dump_failed = true; return;
         }
     }
-    gl_renderer_set_hd_texture_mode(session->replacements || enabled);
     session->dump = enabled != 0;
+    gl_renderer_set_hd_texture_mode(session->active());
     session->dump_failed = false;
 }
 extern "C" int gpu_hd_textures_replacements_enabled(void) { return session && session->replacements; }
 extern "C" int gpu_hd_textures_dump_enabled(void) { return session && session->dump; }
-extern "C" int gpu_hd_textures_active(void) { return session && (session->replacements || session->dump); }
+extern "C" int gpu_hd_textures_active(void) { return session && session->active(); }
 extern "C" void gpu_hd_textures_get_diag(GpuHdTextureDiag* out) {
     if (!out) return;
     *out = {};
@@ -417,6 +448,12 @@ extern "C" void gpu_hd_textures_get_diag(GpuHdTextureDiag* out) {
     out->decode_evictions = info.decode_evictions;
     out->decoded_bytes = info.decoded_bytes;
     out->dumped_textures = info.queued_dump_count; out->pending_dump_sources = info.pending_dump_sources;
+    out->enlarge = session->enlarge;
+    if (session->enlarged) {
+        const HdAutoStats stats = session->enlarged->stats();
+        out->auto_queued = stats.queued; out->auto_enlarged = stats.enlarged; out->auto_ready = stats.ready;
+        out->auto_held_back = stats.held_back; out->auto_bytes = stats.bytes;
+    }
     if (session->beetle) { HdTexturePackInfo beetle_info{}; hd_texture_pack_get_info(session->beetle, &beetle_info); out->replacement_count = beetle_info.unique_key_count; }
     else out->replacement_count = info.replacement_count;
     std::string diagnostic = info.diagnostic ? info.diagnostic : "";
@@ -447,6 +484,7 @@ extern "C" void gpu_hd_textures_reset_tracking(void) {
     gl_renderer_clear_hd_texture_cache();
     session->compositions.clear(); session->composition_bytes = 0;
     session->copy_pending = false;
+    if (session->enlarged) session->enlarged->reset();
     hd_texture_pack_reset_tracking(session->beetle);
     duck_texture_pack_reset_tracking(session->duck);
 }
@@ -459,6 +497,7 @@ extern "C" void gpu_hd_textures_begin_copy(int sx, int sy, int dx, int dy, int w
     if (!session || !native_vram) return;
     session->copy_pending = false;
     if (width < 1 || width > 1024 || height < 1 || height > 512) { gpu_hd_textures_reset_tracking(); return; }
+    if (session->enlarged) session->enlarged->invalidate(dx, dy, width, height);
     hd_texture_pack_invalidate(session->beetle, dx & 1023, dy & 511, width, height);
     session->copy_pending = duck_texture_pack_begin_copy(session->duck, sx & 1023, sy & 511,
         dx & 1023, dy & 511, width, height, native_vram, kVramWords) > 0;
@@ -507,6 +546,7 @@ extern "C" int gpu_hd_textures_residency_load(const uint8_t* data, size_t size) 
 extern "C" void gpu_hd_textures_invalidate(int x, int y, int width, int height) {
     if (!session || width < 1 || height < 1) return;
     if (width > 1024 || height > 512) { gpu_hd_textures_reset_tracking(); return; }
+    if (session->enlarged) session->enlarged->invalidate(x, y, width, height);
     hd_texture_pack_invalidate(session->beetle, x & 1023, y & 511, width, height);
     duck_texture_pack_invalidate(session->duck, x & 1023, y & 511, width, height);
 }
@@ -515,6 +555,7 @@ extern "C" void gpu_hd_textures_track_upload(int x, int y, int width, int height
     (void)words;
     if (!session || !native_vram || width < 1 || width > 1024 || height < 1 || height > 512) return;
     if (width == 1024 && height == 512) { gpu_hd_textures_reset_tracking(); return; }
+    if (session->enlarged) session->enlarged->invalidate(x, y, width, height);
     /* gpu.c's A0 staging already contains post-mask words. Read the canonical
      * mirror here also for host-initiated transfers which use raw input. */
     const size_t count = static_cast<size_t>(width) * height;
@@ -565,26 +606,18 @@ extern "C" void gpu_hd_textures_restage(void) {
             hd_texture_pack_track_upload(session->beetle, r[0], r[1], r[2], r[3], words.data(), count, nullptr);
     }
 }
-static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
-                                            const int limits[4], uint32_t window,
-                                            int semi, GpuHdTextureImage* image, bool allow_gl_cache) {
-    if (!image) return 0;
-    *image = {};
-    if (!session) return 0;
-    ++session->diag.draw_queries;
-    HdTextureDrawQuery query{};
-    if (!make_query(tp, cx, cy, limits, window, query)) return 0;
-    dump_query(query, semi);
-    if (!session->replacements) return 0;
+namespace {
+enum class FileResult { None, Pending, Ready };
+FileResult acquire_file(const HdTextureDrawQuery& query, int semi, GpuHdTextureImage* image, bool allow_gl_cache) {
     auto lease = std::unique_ptr<Lease>(new (std::nothrow) Lease);
-    if (!lease) return 0;
+    if (!lease) return FileResult::Pending;
     if (session->beetle) {
         HdTextureMatch match{};
-        if (hd_texture_pack_match(session->beetle, &query, &match) != HD_TEXTURE_LOOKUP_FOUND) return 0;
+        if (hd_texture_pack_match(session->beetle, &query, &match) != HD_TEXTURE_LOOKUP_FOUND) return FileResult::None;
         ++session->diag.matched_draws;
         hd_texture_pack_request_decode(session->beetle, match.entry.texture_hash, match.entry.palette_hash);
         if (hd_texture_pack_acquire_decoded(session->beetle, match.entry.texture_hash,
-                                          match.entry.palette_hash, &lease->beetle) != HD_TEXTURE_LOOKUP_FOUND) return 0;
+                                          match.entry.palette_hash, &lease->beetle) != HD_TEXTURE_LOOKUP_FOUND) return FileResult::Pending;
         const unsigned pixels_per_word = 4u >> query.depth;
         image->rgba = lease->beetle.rgba; image->width = lease->beetle.width;
         image->height = lease->beetle.height; image->stride = lease->beetle.stride;
@@ -597,7 +630,7 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
     } else {
         try {
             std::array<DuckTextureMatch,kMaxParts> matches{}; size_t count = 0;
-            if (duck_texture_pack_match_parts(session->duck, &query, semi, matches.data(), matches.size(), &count) != HD_TEXTURE_LOOKUP_FOUND || !count) return 0;
+            if (duck_texture_pack_match_parts(session->duck, &query, semi, matches.data(), matches.size(), &count) != HD_TEXTURE_LOOKUP_FOUND || !count) return FileResult::None;
             ++session->diag.matched_draws;
             const auto& match = matches[0];
             if (count == 1 && match.clip_u <= query.u_first && match.clip_v <= query.v_first &&
@@ -609,7 +642,7 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
                     image->stride = image->width * 4u;
                 } else {
                     duck_texture_pack_request_decode(session->duck, match.entry_id);
-                    if (duck_texture_pack_acquire_decoded(session->duck, match.entry_id, &lease->duck) != HD_TEXTURE_LOOKUP_FOUND) return 0;
+                    if (duck_texture_pack_acquire_decoded(session->duck, match.entry_id, &lease->duck) != HD_TEXTURE_LOOKUP_FOUND) return FileResult::Pending;
                     image->rgba = lease->duck.rgba; image->width = lease->duck.width;
                     image->height = lease->duck.height; image->stride = lease->duck.stride;
                 }
@@ -631,10 +664,10 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
                         duck_texture_pack_request_decode(session->duck, matches[i].entry_id);
                         if (duck_texture_pack_acquire_decoded(session->duck, matches[i].entry_id, &decoded.pixels[i]) == HD_TEXTURE_LOOKUP_FOUND) ++ready;
                     }
-                    if (!ready) return 0;
+                    if (!ready) return FileResult::Pending;
                     lease->composition = compose(query, matches, decoded, count, std::move(signature), palette);
                 }
-                if (!lease->composition) return 0;
+                if (!lease->composition) return FileResult::Pending;
                 const auto& composed = *lease->composition;
                 image->rgba = composed.rgba.data(); image->width = composed.width;
                 image->height = composed.height; image->stride = composed.width * 4u;
@@ -643,11 +676,46 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
                 image->origin_u = query.u_first; image->origin_v = query.v_first;
                 image->cache_key = composed.cache_key; image->alpha_mode = 4;
             }
-        } catch (const std::exception&) { return 0; }
+        } catch (const std::exception&) { return FileResult::Pending; }
     }
     image->generation = generation; image->lease = lease.release();
     ++session->diag.ready_draws;
-    return 1;
+    return FileResult::Ready;
+}
+/* No file covers the draw: the session's own enlarged original. */
+int acquire_enlarged(const HdTextureDrawQuery& query, GpuHdTextureImage* image, bool allow_gl_cache) {
+    try {
+        HdAutoImage found;
+        if (!session->enlarged->lookup(query, !dumps_suppressed, found) || (!found.rgba && !allow_gl_cache)) return 0;
+        auto lease = std::unique_ptr<Lease>(new Lease);
+        image->rgba = found.rgba ? found.rgba->data() : nullptr;
+        image->width = found.width; image->height = found.height; image->stride = found.width * 4u;
+        image->source_width = found.source_width; image->source_height = found.source_height;
+        image->origin_u = found.origin_u; image->origin_v = found.origin_v;
+        image->cache_key = found.key; image->alpha_mode = 4;
+        lease->enlarged = std::move(found.rgba);
+        image->generation = generation; image->lease = lease.release();
+        ++session->diag.auto_draws;
+        return 1;
+    } catch (const std::exception&) { return 0; }
+}
+}
+static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
+                                            const int limits[4], uint32_t window,
+                                            int semi, GpuHdTextureImage* image, bool allow_gl_cache) {
+    if (!image) return 0;
+    *image = {};
+    if (!session) return 0;
+    ++session->diag.draw_queries;
+    HdTextureDrawQuery query{};
+    if (!make_query(tp, cx, cy, limits, window, query)) return 0;
+    dump_query(query, semi);
+    if (session->replacements) {
+        const FileResult file = acquire_file(query, semi, image, allow_gl_cache);
+        /* A file that is still decoding shows the original, not a stand-in. */
+        if (file != FileResult::None) return file == FileResult::Ready;
+    }
+    return session->enlarged ? acquire_enlarged(query, image, allow_gl_cache) : 0;
 }
 extern "C" int gpu_hd_textures_acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
     const int limits[4], uint32_t window, int semi, GpuHdTextureImage* image) {

@@ -573,6 +573,86 @@ static void indexed_palette_scene(const char* root) {
     check(native[0]==0x03e0,"indexed presentation preserves native source-index RGB");
 }
 
+/* Textures without a file, enlarged by the session itself. */
+static uint8_t enlarge_native[2][64*64*4];
+static void enlarge_draw(int semi) {
+    state();gr_fill_rect(0,0,16,16,0x03e0);gr_set_semi_transparency(semi,1);
+    gr_draw_textured_rect(4,4,8,8,0,0,0,301,9u);gr_set_semi_transparency(0,0);capture();
+}
+/* Draw for up to `frames` guest frames until the picture differs from native. */
+static int enlarge_wait(int semi,int frames) {
+    for(int i=0;i<frames;++i) {
+        enlarge_draw(semi);
+        if(memcmp(pixels,enlarge_native[semi],sizeof(pixels))) return i;
+        gr_hd_texture_frame();SDL_Delay(2);
+    }
+    return -1;
+}
+static void enlarge_scene(const char* root) {
+    /* 4-bit 8x8: red and blue meet along a diagonal, one STP and one cutout block. */
+    uint16_t colors[16]={0,0x001f,0x7c00,0x801f},words[2*8]={0};char error[256]={0};
+    for(int y=0;y<8;++y) for(int x=0;x<8;++x)
+        words[y*2+x/4]|=(uint16_t)((y>=6?(x<4?3:0):x+y<7?1:2)<<(x%4*4));
+    check(gpu_hd_textures_configure(root,1,0,error,sizeof(error)),"enlarge session opens");
+    state();gr_vram_transfer_in(0,301,16,1,colors);gr_vram_transfer_in(576,0,2,8,words);
+    for(int semi=0;semi<2;++semi) {enlarge_draw(semi);memcpy(enlarge_native[semi],pixels,sizeof(pixels));}
+    static uint16_t native_vram_copy[1024*512];gl_renderer_sync_cpu();memcpy(native_vram_copy,vram,sizeof(vram));
+    check(enlarge_wait(0,20)<0,"without enlarging the native picture stays");
+
+    check(!gpu_hd_textures_set_enlarge(3),"only 0, 2 and 4 are factors");
+    check(gpu_hd_textures_set_enlarge(4),"enlarging switches on");
+    check(enlarge_wait(0,200)>=4,"enlarged after quiet frames");
+    check(sample(17,17)[0]>240&&sample(17,17)[2]<10&&sample(45,35)[2]>240&&sample(45,35)[0]<10,
+          "surfaces keep their colors");
+    /* On the diagonal native texels are all red or all blue; the enlarged
+     * edge cuts through them. */
+    int cut=0;
+    for(int k=0;k<6;++k) {
+        int red=0,blue=0;
+        for(int y=0;y<4;++y) for(int x=0;x<4;++x) {
+            const uint8_t* at=sample(16+(6-k)*4+x,16+k*4+y);red+=at[0]>200;blue+=at[2]>200;
+        }
+        cut+=red&&blue;
+    }
+    check(cut>=4,"enlarged edge runs through native texels");
+    check(sample(45,45)[1]>200&&sample(45,45)[0]<20,"cutout stays cutout");
+    enlarge_draw(1);
+    check(sample(20,45)[0]>240&&sample(20,45)[1]>240,"STP block still adds to the green behind it");
+    check(sample(17,17)[0]>240&&sample(17,17)[1]<10,"opaque block still covers it");
+    gl_renderer_sync_cpu();
+    check(!memcmp(native_vram_copy,vram,sizeof(vram)),"enlarging never changes native VRAM");
+    GpuHdTextureDiag diag;gpu_hd_textures_get_diag(&diag);
+    check(diag.enlarge==4&&diag.auto_enlarged>=1&&diag.auto_ready>=1&&diag.auto_bytes>0,"enlarge counters");
+    /* New pixels show at once, in their own colors. */
+    uint16_t blue_words[16];for(int i=0;i<16;++i) blue_words[i]=0x2222;
+    gr_vram_transfer_in(576,0,2,8,blue_words);enlarge_draw(0);
+    check(sample(17,17)[2]>240&&sample(17,17)[0]<10,"overwritten texture never shows the old picture");
+    gr_vram_transfer_in(576,0,2,8,words);
+
+    /* A generated frame starts no work; an own file wins over enlarging. */
+    check(gpu_hd_textures_set_enlarge(0)&&gpu_hd_textures_set_enlarge(2),"factor changes live");
+    gpu_hd_textures_suppress_dumps(1);
+    check(enlarge_wait(0,20)<0,"generated frames never start enlarging");
+    gpu_hd_textures_suppress_dumps(0);
+    check(enlarge_wait(0,200)>=0,"real frames do");
+    gr_vram_transfer_in(0,300,16,1,part_palette);gr_vram_transfer_in(832,16,2,1,part_p4_words);
+    const int part[4]={0,16,1,16};GpuHdTextureImage image={0};int file=0;
+    for(int i=0;i<40;++i) {
+        if(gpu_hd_textures_acquire_draw(13u,0,300,part,0,0,&image)) file+=image.alpha_mode!=4||image.rgba[0]>200;
+        gpu_hd_textures_release_image(&image);gr_hd_texture_frame();SDL_Delay(1);
+    }
+    check(file>0,"an own file wins over enlarging");
+
+    /* Works without replacements, and off is exactly the native picture. */
+    check(gpu_hd_textures_configure(root,0,0,error,sizeof(error))&&!gpu_hd_textures_active(),"nothing on, not active");
+    check(gpu_hd_textures_set_enlarge(4)&&gpu_hd_textures_active(),"enlarging alone is active");
+    check(enlarge_wait(0,200)>=0,"enlarging alone draws");
+    check(gpu_hd_textures_set_enlarge(0)&&!gpu_hd_textures_active(),"enlarging alone switches off");
+    for(int semi=0;semi<2;++semi) {
+        enlarge_draw(semi);check(!memcmp(pixels,enlarge_native[semi],sizeof(pixels)),"off is the native picture again");
+    }
+}
+
 int main(int argc,char** argv) {
     if(argc==2 && !strcmp(argv[1],"--native-baseline")) {
         char* native_args[]={"hd-baseline","4","twin","1"};
@@ -686,6 +766,7 @@ int main(int argc,char** argv) {
     check(gl_renderer_stereo_unavailable()!=PSX_MOD_RENDER_PASS_READY,"stereo refuses HD authority");
     GpuHdTextureDiag diag; gpu_hd_textures_get_diag(&diag);
     check(diag.applied_draws>0,"replacement diagnostics record actual GL submissions");
+    enlarge_scene(argv[1]);
     /* Preserve the established Beetle numeric-key path with source origin
      * offset, native cutout and native STP authority. */
     char beetle_root[2048],beetle_png[2304],hashes[2304];

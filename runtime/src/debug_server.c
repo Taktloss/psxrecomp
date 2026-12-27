@@ -10727,7 +10727,8 @@ static void handle_hd_textures(int id, const char *json)
     const int replacements = json_get_int(json, "replacements", -1);
     const int dump = json_get_int(json, "dump", -1);
     const int reload = json_get_int(json, "reload", 0);
-    if (replacements != -1 || dump != -1 || reload) {
+    const int enlarge = json_get_int(json, "enlarge", -1);
+    if (replacements != -1 || dump != -1 || reload || enlarge != -1) {
         if ((replacements < -1 || replacements > 1) || (dump < -1 || dump > 1)) {
             send_err(id, "replacements and dump must be 0 or 1"); return;
         }
@@ -10745,6 +10746,9 @@ static void handle_hd_textures(int id, const char *json)
             if (reload && !gpu_hd_textures_reload(error, sizeof(error))) {
                 send_err(id, error); return;
             }
+        }
+        if (!gpu_hd_textures_set_enlarge(enlarge != -1 ? enlarge : info.enlarge)) {
+            send_err(id, "enlarge must be 0, 2 or 4"); return;
         }
         gpu_hd_textures_get_diag(&info);
     }
@@ -10764,6 +10768,8 @@ static void handle_hd_textures(int id, const char *json)
              "\"composition_hits\":%llu,\"composition_builds\":%llu,\"composition_pixels\":%llu,"
              "\"gl_uploads\":%llu,\"gl_evictions\":%llu,"
              "\"decoded_images\":%llu,\"decode_evictions\":%llu,\"decoded_bytes\":%llu,"
+             "\"enlarge\":%d,\"auto_queued\":%llu,\"auto_enlarged\":%llu,\"auto_ready\":%llu,"
+             "\"auto_held_back\":%llu,\"auto_bytes\":%llu,\"auto_draws\":%llu,"
              "\"diagnostic\":\"%s\"}",
              id, root_json, info.active ? "true" : "false",
              info.replacements ? "true" : "false", info.dump ? "true" : "false", info.format,
@@ -10779,7 +10785,10 @@ static void handle_hd_textures(int id, const char *json)
              (unsigned long long)info.composition_pixels,
              (unsigned long long)info.gl_uploads, (unsigned long long)info.gl_evictions,
              (unsigned long long)info.decoded_images, (unsigned long long)info.decode_evictions,
-             (unsigned long long)info.decoded_bytes, diagnostic_json);
+             (unsigned long long)info.decoded_bytes, info.enlarge,
+             (unsigned long long)info.auto_queued, (unsigned long long)info.auto_enlarged,
+             (unsigned long long)info.auto_ready, (unsigned long long)info.auto_held_back,
+             (unsigned long long)info.auto_bytes, (unsigned long long)info.auto_draws, diagnostic_json);
 }
 
 /* Dynamic internal resolution ([video] dynamic_resolution; docs/TCP_COMMANDS.md).
