@@ -33,6 +33,7 @@ constexpr size_t kMaxParts = 64;
 constexpr size_t kPreloadMaxBytes = size_t{512} * 1024u * 1024u;
 constexpr unsigned kPreloadThreads = 4;
 /* Enlarged pictures waiting for the GL cache; it owns them afterwards. */
+constexpr size_t kEnlargedUploadPerFrame = size_t{8} * 1024u * 1024u;
 constexpr size_t kEnlargedBudget = size_t{64} * 1024u * 1024u;
 struct Composition {
     std::vector<uint64_t> signature;
@@ -50,6 +51,7 @@ struct Session {
     bool dump_failed = false;
     bool copy_pending = false;
     int enlarge = 0;
+    size_t enlarged_uploads = 0;   /* bytes this frame */
     std::unique_ptr<HdTextureAuto> enlarged;
     bool active() const { return replacements || dump || enlarge; }
     std::vector<std::shared_ptr<Composition>> compositions;
@@ -414,7 +416,17 @@ extern "C" int gpu_hd_textures_set_enlarge(int factor) {
     gl_renderer_set_hd_texture_mode(session->active());
     return 1;
 }
-extern "C" void gpu_hd_textures_frame(void) { if (session && session->enlarged) session->enlarged->frame(); }
+extern "C" void gpu_hd_textures_frame(void) {
+    if (!session || !session->enlarged) return;
+    session->enlarged_uploads = 0;
+    session->enlarged->frame();
+}
+extern "C" int gpu_hd_textures_admit_upload(uint64_t cache_key, size_t bytes) {
+    if (!session || (cache_key >> 62) != 1) return 1;
+    if (session->enlarged_uploads && session->enlarged_uploads + bytes > kEnlargedUploadPerFrame) return 0;
+    session->enlarged_uploads += bytes;
+    return 1;
+}
 extern "C" void gpu_hd_textures_set_dump_enabled(int enabled) {
     if (!session || session->dump == (enabled != 0)) return;
     /* The render thread may be dumping (dump_draw) or tracking residency. */

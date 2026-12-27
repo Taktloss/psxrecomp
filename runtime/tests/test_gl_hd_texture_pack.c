@@ -629,6 +629,19 @@ static void enlarge_scene(const char* root) {
     check(sample(17,17)[2]>240&&sample(17,17)[0]<10,"overwritten texture never shows the old picture");
     gr_vram_transfer_in(576,0,2,8,words);
 
+    /* A burst larger than one frame's upload share still arrives. */
+    static uint16_t page_words[64*256];for(int i=0;i<64*256;++i) page_words[i]=(uint16_t)(i*40503u>>3);
+    gr_vram_transfer_in(640,0,64,256,page_words);
+    for(int n=0;n<5;++n) {uint16_t c[16];for(int i=0;i<16;++i) c[i]=(uint16_t)(1+i*1999+n);gr_vram_transfer_in(0,310+n,16,1,c);}
+    GpuHdTextureDiag start;gpu_hd_textures_get_diag(&start);
+    for(int i=0;i<60;++i) {
+        state();for(int n=0;n<5;++n) gr_draw_textured_rect(0,0,255,255,0,0,0,310+n,10u);
+        gr_hd_texture_frame();SDL_Delay(4);
+    }
+    gpu_hd_textures_get_diag(&diag);
+    check(diag.gl_uploads-start.gl_uploads>=5,"20 MiB of enlarged textures reach the GPU over some frames");
+    gr_fill_rect(0,0,256,256,0);
+
     /* A generated frame starts no work; an own file wins over enlarging. */
     check(gpu_hd_textures_set_enlarge(0)&&gpu_hd_textures_set_enlarge(2),"factor changes live");
     gpu_hd_textures_suppress_dumps(1);
