@@ -50,7 +50,7 @@ void gpu_hd_textures_note_gl_cache(int eviction);
 /* May this picture go to the GPU now? Files always; textures enlarged while
  * playing get ready in bursts (a level appears), so each frame takes a share
  * and the rest is drawn as original until then. */
-int gpu_hd_textures_admit_upload(uint64_t cache_key, size_t bytes);
+int gpu_hd_textures_admit_upload(int enlarged, size_t bytes);
 /* Non-GL backends can observe native draws for dumping; replacements remain
  * an OpenGL presentation feature. */
 void gpu_hd_textures_observe_draw(uint16_t texpage, uint16_t clut_x,
@@ -100,6 +100,7 @@ typedef struct GpuHdTextureImage {
     /* 1: Beetle (native STP), 2: Duck non-ST, 3: Duck ST alpha encoding,
      * 4: composed or enlarged cutout/STP/opaque classes (alpha 0/128/255). */
     int alpha_mode;
+    int enlarged;   /* 1: made while playing, 0: from replacement files */
     void* lease;
 } GpuHdTextureImage;
 

@@ -588,6 +588,36 @@ static int enlarge_wait(int semi,int frames) {
     }
     return -1;
 }
+/* Texture filters on enlarged cutouts: a red texture with cutout blocks over
+ * green, drawn larger and smaller than its own texels. Every pixel is the
+ * texture's red or the background's green; a dark or mixed rim is neither. */
+static void enlarge_filter_scene(void) {
+    uint16_t colors[16]={0,0x001f},words[4*16];
+    for(int y=0;y<16;++y) for(int x=0;x<4;++x) words[y*4+x]=((y>>2)+x)&1?0x1111:0;
+    gr_vram_transfer_in(0,320,16,1,colors);gr_vram_transfer_in(704,0,4,16,words);
+    for(int filter=0;filter<4;++filter) for(int size=6;size<=15;size+=9) for(int semi=0;semi<2;++semi) {
+        const int u=size==15?5:15;   /* 15 pixels for 5 texels, 6 for 15 */
+        GpuHdTextureDiag from,to;int red=0,green=0,other=0;
+        gr_set_texture_filter(filter);
+        for(int i=0;i<200;++i) {
+            gpu_hd_textures_get_diag(&from);
+            state();gr_fill_rect(0,0,16,16,0x03e0);gr_set_semi_transparency(semi,1);
+            gr_draw_textured_triangle(0,0,0,0,size,0,u,0,0,size,0,u,0,320,11u);
+            gr_set_semi_transparency(0,0);capture();
+            gpu_hd_textures_get_diag(&to);
+            if(to.auto_draws>from.auto_draws) break;
+            gr_hd_texture_frame();SDL_Delay(2);
+        }
+        check(to.auto_draws>from.auto_draws,"filtered draw uses the enlarged texture");
+        for(int y=0;y<size*4;++y) for(int x=0;x<size*4;++x) {
+            const uint8_t* at=sample(x,y);
+            if(at[0]>240&&at[1]<10&&at[2]<10) ++red; else if(at[0]<10&&at[1]>240&&at[2]<10) ++green; else ++other;
+        }
+        if(other) fprintf(stderr,"filter %d size %d semi %d: %d red, %d green, %d other\n",filter,size,semi,red,green,other);
+        check(red>20&&green>20&&!other,"filtered enlarged cutouts have no rim");
+    }
+    gr_set_texture_filter(0);
+}
 static void enlarge_scene(const char* root) {
     /* 4-bit 8x8: red and blue meet along a diagonal, one STP and one cutout block. */
     uint16_t colors[16]={0,0x001f,0x7c00,0x801f},words[2*8]={0};char error[256]={0};
@@ -642,6 +672,19 @@ static void enlarge_scene(const char* root) {
     check(diag.gl_uploads-start.gl_uploads>=5,"20 MiB of enlarged textures reach the GPU over some frames");
     gr_fill_rect(0,0,256,256,0);
 
+    /* A restage (rollback, savestate, rewind) keeps what the GPU already has:
+     * the pictures are keyed by content, so the next draw is enlarged at once
+     * and nothing is uploaded again. */
+    check(enlarge_wait(0,200)>=0,"enlarged before the restage");
+    static uint8_t before_restage[sizeof(pixels)];memcpy(before_restage,pixels,sizeof(pixels));
+    gpu_hd_textures_get_diag(&start);
+    gl_renderer_sync_cpu();gl_renderer_restage_vram_after_savestate();enlarge_draw(0);
+    gpu_hd_textures_get_diag(&diag);
+    check(!memcmp(before_restage,pixels,sizeof(pixels)),"the first draw after a restage is enlarged");
+    check(diag.gl_uploads==start.gl_uploads,"a restage uploads no enlarged texture again");
+
+    enlarge_filter_scene();
+
     /* A generated frame starts no work; an own file wins over enlarging. */
     check(gpu_hd_textures_set_enlarge(0)&&gpu_hd_textures_set_enlarge(2),"factor changes live");
     gpu_hd_textures_suppress_dumps(1);
@@ -651,7 +694,7 @@ static void enlarge_scene(const char* root) {
     gr_vram_transfer_in(0,300,16,1,part_palette);gr_vram_transfer_in(832,16,2,1,part_p4_words);
     const int part[4]={0,16,1,16};GpuHdTextureImage image={0};int file=0;
     for(int i=0;i<40;++i) {
-        if(gpu_hd_textures_acquire_draw(13u,0,300,part,0,0,&image)) file+=image.alpha_mode!=4||image.rgba[0]>200;
+        if(gpu_hd_textures_acquire_draw(13u,0,300,part,0,0,&image)) file+=!image.enlarged;
         gpu_hd_textures_release_image(&image);gr_hd_texture_frame();SDL_Delay(1);
     }
     check(file>0,"an own file wins over enlarging");
@@ -661,6 +704,13 @@ static void enlarge_scene(const char* root) {
     check(gpu_hd_textures_set_enlarge(4)&&gpu_hd_textures_active(),"enlarging alone is active");
     check(enlarge_wait(0,200)>=0,"enlarging alone draws");
     check(gpu_hd_textures_set_enlarge(0)&&!gpu_hd_textures_active(),"enlarging alone switches off");
+    for(int factor=0;factor<=4;factor+=4) {
+        check(gpu_hd_textures_set_enlarge(factor)&&gpu_hd_textures_admit_upload(0,(size_t)9<<20)&&
+              gpu_hd_textures_admit_upload(0,(size_t)9<<20),"files never wait for the upload share");
+    }
+    gr_hd_texture_frame();
+    check(gpu_hd_textures_admit_upload(1,(size_t)9<<20)&&!gpu_hd_textures_admit_upload(1,(size_t)9<<20),"enlarged textures do");
+    check(gpu_hd_textures_set_enlarge(0),"off again");
     for(int semi=0;semi<2;++semi) {
         enlarge_draw(semi);check(!memcmp(pixels,enlarge_native[semi],sizeof(pixels)),"off is the native picture again");
     }

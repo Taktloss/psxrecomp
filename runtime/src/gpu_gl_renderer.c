@@ -2186,6 +2186,34 @@ static const char *TEX_FS =
     "  vec2 t=clamp((uv-v_hd_source.xy)/v_hd_source.zw,lo,max(lo,hi));\n"
     "  return textureGrad(u_hd_texture,t,dx/v_hd_source.zw,dy/v_hd_source.zw);\n"
     "}\n"
+    /* Mode 4 keeps the class (cutout, STP, opaque) in alpha, so filtering
+     * across a class border would draw a dark, half-transparent rim. The
+     * nearest texel decides the class; near a border only texels of that
+     * class carry weight. A footprint of one class uses the mip chain. */
+    "vec4 hd_class_filtered(vec2 uv, vec2 dx, vec2 dy){\n"
+    "  vec4 c=hd_texel(uv);\n"
+    "  if(c.a==0.0 || (v_twin&1023)!=0 || any(lessThan(uv,vec2(0.0))) || any(greaterThanEqual(uv,vec2(256.0)))) return c;\n"
+    "  vec4 g=hd_texel_filtered(uv,dx,dy);\n"
+    "  if(abs(g.a-c.a)<0.001) return g;\n"
+    "  ivec2 size=textureSize(u_hd_texture,0); vec2 sz=vec2(size);\n"
+    "  vec2 lo=(vec2(v_limits.xy)-v_hd_source.xy)/v_hd_source.zw+0.5/sz;\n"
+    "  vec2 hi=(vec2(v_limits.zw)+1.0-v_hd_source.xy)/v_hd_source.zw-0.5/sz;\n"
+    "  hi=max(lo,hi);\n"
+    "  dx*=min(1.0,8.0/max(length(dx),0.001)); dy*=min(1.0,8.0/max(length(dy),0.001));\n"
+    "  int nx=clamp(int(ceil(length(dx/v_hd_source.zw*sz))),1,4);\n"
+    "  int ny=clamp(int(ceil(length(dy/v_hd_source.zw*sz))),1,4);\n"
+    "  vec4 sum=vec4(0.0);\n"
+    "  for(int j=0;j<ny;++j) for(int i=0;i<nx;++i){\n"
+    "    vec2 o=dx*((float(i)+0.5)/float(nx)-0.5)+dy*((float(j)+0.5)/float(ny)-0.5);\n"
+    "    vec2 t=clamp((uv+o-v_hd_source.xy)/v_hd_source.zw,lo,hi)*sz-0.5;\n"
+    "    ivec2 b=ivec2(floor(t)); vec2 f=fract(t);\n"
+    "    for(int y=0;y<2;++y) for(int x=0;x<2;++x){\n"
+    "      vec4 s=texelFetch(u_hd_texture,clamp(b+ivec2(x,y),ivec2(0),size-ivec2(1)),0);\n"
+    "      if(s.a==c.a) sum+=vec4(s.rgb,1.0)*(x==0?1.0-f.x:f.x)*(y==0?1.0-f.y:f.y);\n"
+    "    }\n"
+    "  }\n"
+    "  return sum.a>0.0 ? vec4(sum.rgb/sum.a,c.a) : c;\n"
+    "}\n"
     /* [video] texture_lod: mip-level emulation for CLUT/15-bit pages, which
      * have no GL mip chain (they are decoded per fetch from raw VRAM). The
      * screen-space UV footprint gives a major and a minor axis; up to u_aniso
@@ -2286,7 +2314,7 @@ static const char *TEX_FS =
     "    if(hit*2<n*n) discard;\n"
     "    rgb=sum/float(hit);\n"
     "  } else if (v_hd_mode != 0) {\n"
-    "    vec4 hd=fmode!=0 ? hd_texel_filtered(uv,dx,dy) : hd_texel(uv);\n"
+    "    vec4 hd=fmode==0 ? hd_texel(uv) : v_hd_mode==4 ? hd_class_filtered(uv,dx,dy) : hd_texel_filtered(uv,dx,dy);\n"
     "    rgb=hd.rgb;\n"
     "    if(v_hd_mode==1){\n"
     "      if(hd.a==0.0) discard;\n"
@@ -3713,6 +3741,7 @@ typedef struct HdGlTexture {
     GLuint texture;
     size_t bytes;
     uint32_t width, height;
+    int enlarged;
 } HdGlTexture;
 static HdGlTexture s_hd_gl_cache[HD_GL_CACHE_CAP];
 static size_t s_hd_gl_cache_bytes;
@@ -3736,18 +3765,26 @@ static int hd_gl_find(uint64_t key, uint64_t generation) {
     return -1;
 }
 
+static void hd_gl_clear(int keep_enlarged) {
+    flush_flat_batch(); flush_tex_batch(); hiw_flush_queue();
+    for (int i = 0; i < HD_GL_CACHE_CAP; ++i) {
+        HdGlTexture* texture = &s_hd_gl_cache[i];
+        if (!texture->texture || (keep_enlarged && texture->enlarged)) continue;
+        if (s_ctx) glDeleteTextures(1, &texture->texture);
+        s_hd_gl_cache_bytes -= texture->bytes;
+        memset(texture, 0, sizeof(*texture));
+    }
+    s_tb_hd_tex = 0;
+}
 void gl_renderer_clear_hd_texture_cache(void) {
     /* Pack (re)configuration: the render thread must be idle before the
      * session and its replacement textures change. */
     GL_RT_SYNC("clear_hd_texture_cache");
-    flush_flat_batch(); flush_tex_batch(); hiw_flush_queue();
-    for (int i = 0; i < HD_GL_CACHE_CAP; ++i) {
-        if (s_ctx && s_hd_gl_cache[i].texture)
-            glDeleteTextures(1, &s_hd_gl_cache[i].texture);
-    }
-    memset(s_hd_gl_cache, 0, sizeof(s_hd_gl_cache));
-    memset(s_hd_gl_hint, 0, sizeof(s_hd_gl_hint));
-    s_hd_gl_cache_bytes = 0; s_tb_hd_tex = 0;
+    hd_gl_clear(0);
+}
+void gl_renderer_clear_hd_file_textures(void) {
+    GL_RT_SYNC("clear_hd_file_textures");
+    hd_gl_clear(1);
 }
 int gl_renderer_hd_texture_cached(uint64_t key, uint64_t generation,
                                  uint32_t* width, uint32_t* height) {
@@ -3769,7 +3806,7 @@ static GLuint hd_gl_texture(const GpuHdTextureImage* image) {
         return 0;
     size_t bytes = (size_t)image->stride * image->height;
     if (bytes > HD_GL_CACHE_BUDGET) return 0;
-    if (!gpu_hd_textures_admit_upload(image->cache_key, bytes)) return 0;
+    if (!gpu_hd_textures_admit_upload(image->enlarged, bytes)) return 0;
     while (free_slot < 0 || s_hd_gl_cache_bytes + bytes > HD_GL_CACHE_BUDGET) {
         int oldest = -1;
         for (int i = 0; i < HD_GL_CACHE_CAP; ++i)
@@ -3810,6 +3847,7 @@ static GLuint hd_gl_texture(const GpuHdTextureImage* image) {
     s_hd_gl_hint[hd_gl_hint_of(texture->key, texture->generation)] = (int16_t)(free_slot + 1);
     texture->bytes = bytes; s_hd_gl_cache_bytes += bytes;
     texture->width = image->width; texture->height = image->height;
+    texture->enlarged = image->enlarged;
     gpu_hd_textures_note_gl_cache(0);
     return texture->texture;
 }

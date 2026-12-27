@@ -15,7 +15,7 @@ void gpu_hd_textures_release_image(GpuHdTextureImage* image) {
 }
 void gpu_hd_textures_note_applied(void) {}
 void gpu_hd_textures_note_gl_cache(int eviction) { (void)eviction; }
-int gpu_hd_textures_admit_upload(uint64_t key, size_t bytes) { (void)key; (void)bytes; return 1; }
+int gpu_hd_textures_admit_upload(int enlarged, size_t bytes) { (void)enlarged; (void)bytes; return 1; }
 int gpu_hd_textures_acquire_gl_draw(uint16_t tp, uint16_t cx, uint16_t cy,
     const int limits[4], uint32_t window, int semi, GpuHdTextureImage* image) {
     return gpu_hd_textures_acquire_draw(tp, cx, cy, limits, window, semi, image);

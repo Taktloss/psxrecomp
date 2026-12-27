@@ -421,8 +421,8 @@ extern "C" void gpu_hd_textures_frame(void) {
     session->enlarged_uploads = 0;
     session->enlarged->frame();
 }
-extern "C" int gpu_hd_textures_admit_upload(uint64_t cache_key, size_t bytes) {
-    if (!session || (cache_key >> 62) != 1) return 1;
+extern "C" int gpu_hd_textures_admit_upload(int enlarged, size_t bytes) {
+    if (!session || !enlarged) return 1;
     if (session->enlarged_uploads && session->enlarged_uploads + bytes > kEnlargedUploadPerFrame) return 0;
     session->enlarged_uploads += bytes;
     return 1;
@@ -493,7 +493,9 @@ extern "C" void gpu_hd_textures_suppress_dumps(int on) { dumps_suppressed = on !
 extern "C" void gpu_hd_textures_set_vram(const uint16_t* vram) { native_vram = vram; gpu_hd_textures_reset_tracking(); }
 extern "C" void gpu_hd_textures_reset_tracking(void) {
     if (!session) return;
-    gl_renderer_clear_hd_texture_cache();
+    /* Enlarged textures are keyed by content, so they stay true across a
+     * restage: a netplay rollback must not upload them all again. */
+    gl_renderer_clear_hd_file_textures();
     session->compositions.clear(); session->composition_bytes = 0;
     session->copy_pending = false;
     if (session->enlarged) session->enlarged->reset();
@@ -704,7 +706,7 @@ int acquire_enlarged(const HdTextureDrawQuery& query, GpuHdTextureImage* image, 
         image->width = found.width; image->height = found.height; image->stride = found.width * 4u;
         image->source_width = found.source_width; image->source_height = found.source_height;
         image->origin_u = found.origin_u; image->origin_v = found.origin_v;
-        image->cache_key = found.key; image->alpha_mode = 4;
+        image->cache_key = found.key; image->alpha_mode = 4; image->enlarged = 1;
         lease->enlarged = std::move(found.rgba);
         image->generation = generation; image->lease = lease.release();
         ++session->diag.auto_draws;
