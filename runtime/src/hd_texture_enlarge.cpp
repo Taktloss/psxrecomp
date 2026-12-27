@@ -114,7 +114,8 @@ bool hd_texture_enlarge(const uint8_t* source, uint32_t width, uint32_t height,
                         unsigned factor, std::vector<uint8_t>& out) {
     if (!source || !width || !height || width > 1024 || height > 1024 || (factor != 2 && factor != 4)) return false;
     static const Kernels two = make_kernels(2), four = make_kernels(4);
-    static const std::vector<Offset> offsets = fill_offsets();
+    /* Never destroyed: a worker may still enlarge while the process exits. */
+    static const std::vector<Offset>& offsets = *new std::vector<Offset>(fill_offsets());
     const Kernels& kernels = factor == 2 ? two : four;
     const int w = static_cast<int>(width), h = static_cast<int>(height), f = static_cast<int>(factor);
     const ptrdiff_t stride = w + 2 * kBorder;

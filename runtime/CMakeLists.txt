@@ -1007,6 +1007,13 @@ if(BUILD_TESTING)
         src/hd_texture_enlarge.cpp)
     target_include_directories(hd_texture_enlarge_test PRIVATE include)
     add_test(NAME hd_texture_enlarge_test COMMAND hd_texture_enlarge_test)
+    add_executable(hd_texture_auto_test
+        tests/test_hd_texture_auto.cpp
+        src/hd_texture_auto.cpp
+        src/hd_texture_enlarge.cpp)
+    target_include_directories(hd_texture_auto_test PRIVATE include)
+    target_link_libraries(hd_texture_auto_test PRIVATE Threads::Threads)
+    add_test(NAME hd_texture_auto_test COMMAND hd_texture_auto_test)
     add_executable(texture_image_decode_test tests/test_texture_image_decode.cpp)
     target_link_libraries(texture_image_decode_test PRIVATE psx_texture_image_decode)
     add_test(NAME texture_image_decode_test COMMAND texture_image_decode_test
