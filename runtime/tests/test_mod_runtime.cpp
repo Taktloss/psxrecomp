@@ -137,6 +137,7 @@ static void old_session_hud(int, int, void*) { ++hud_calls; }
 static int hd_replacements_value, hd_reload_calls, hd_enlarge_value = -1;
 static std::string hd_root;
 extern "C" void gpu_hd_textures_shutdown(void) { ++hd_shutdown_calls; hd_root.clear(); }
+extern "C" void gpu_hd_textures_set_base(const char*) {}
 extern "C" int gpu_hd_textures_configure(const char* root, int replacements, int dump,
                                           char*, size_t) {
     ++hd_configure_calls;
