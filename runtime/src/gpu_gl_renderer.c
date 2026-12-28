@@ -5116,6 +5116,7 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
         if (gpu_hd_textures_acquire_gl_draw(texpage, clut_x, clut_y, lim, window,
                                         semi >= 0, &hd)) {
             hd_tex = hd_gl_texture(&hd);
+            if (!gpu_hd_textures_shown()) hd_tex = 0;   /* only made ready */
             if (!hd_tex) hd.alpha_mode = 0;
             else gpu_hd_textures_note_applied();
         }

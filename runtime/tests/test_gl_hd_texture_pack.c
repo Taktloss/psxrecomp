@@ -686,6 +686,22 @@ static void enlarge_scene(const char* root) {
     }
     gpu_hd_textures_get_diag(&diag);
     check(diag.gl_uploads-start.gl_uploads>=5,"20 MiB of enlarged textures reach the GPU over some frames");
+    /* The same burst while hidden: it reaches the GPU in the background, so
+     * showing the pictures again uploads nothing and mixes no frame. */
+    gpu_hd_textures_set_shown(0);
+    for(int n=0;n<5;++n) {uint16_t c[16];for(int i=0;i<16;++i) c[i]=(uint16_t)(7+i*1777+n);gr_vram_transfer_in(0,310+n,16,1,c);}
+    gpu_hd_textures_get_diag(&start);
+    for(int i=0;i<60;++i) {
+        state();for(int n=0;n<5;++n) gr_draw_textured_rect(0,0,255,255,0,0,0,310+n,10u);
+        gr_hd_texture_frame();SDL_Delay(4);
+    }
+    gpu_hd_textures_get_diag(&diag);
+    check(diag.gl_uploads-start.gl_uploads>=5,"hidden pictures reach the GPU");
+    check(diag.applied_draws==start.applied_draws,"but are not drawn");
+    gpu_hd_textures_set_shown(1);start=diag;
+    state();for(int n=0;n<5;++n) gr_draw_textured_rect(0,0,255,255,0,0,0,310+n,10u);
+    gpu_hd_textures_get_diag(&diag);
+    check(diag.applied_draws-start.applied_draws>=10&&diag.gl_uploads==start.gl_uploads,"shown again: all of them in the first frame");
     gr_fill_rect(0,0,256,256,0);
 
     /* A restage (rollback, savestate, rewind) keeps what the GPU already has:
@@ -856,6 +872,20 @@ int main(int argc,char** argv) {
     check(gpu_hd_textures_acquire_draw(texture_page,0,0,bounds,0,0,&lease),
           "savestate restage keeps an upload whose words are unchanged");
     gpu_hd_textures_release_image(&lease);
+    /* The same state loaded by a later run of the program. */
+    {
+        uint8_t* res=NULL;size_t res_len=0;GpuHdTextureDiag before;gpu_hd_textures_get_diag(&before);
+        check(before.applied_draws>0,"replacement diagnostics record actual GL submissions");
+        check(gpu_hd_textures_residency_save(&res,&res_len),"uploads seen are saved beside the state");
+        gpu_hd_textures_shutdown();
+        check(gpu_hd_textures_configure(argv[1],1,0,error,sizeof(error)),"a new session");
+        gl_renderer_restage_vram_after_savestate();
+        check(!gpu_hd_textures_acquire_draw(texture_page,0,0,bounds,0,0,&lease),"it has seen no upload");
+        gpu_hd_textures_release_image(&lease);
+        check(gpu_hd_textures_residency_load(res,res_len),"the saved uploads load");
+        check(gpu_hd_textures_acquire_draw(texture_page,0,0,bounds,0,0,&lease),"and are drawn sharp at once");
+        gpu_hd_textures_release_image(&lease);free(res);
+    }
     gr_vram_transfer_in(512,0,4,4,source_words);
     check(gpu_hd_textures_acquire_draw(texture_page,0,0,bounds,0,0,&lease),
           "fresh upload restores identity after state load");
@@ -864,7 +894,6 @@ int main(int argc,char** argv) {
     check(gl_renderer_pass_unavailable()!=PSX_MOD_RENDER_PASS_READY,"passes refuse HD authority");
     check(gl_renderer_stereo_unavailable()!=PSX_MOD_RENDER_PASS_READY,"stereo refuses HD authority");
     GpuHdTextureDiag diag; gpu_hd_textures_get_diag(&diag);
-    check(diag.applied_draws>0,"replacement diagnostics record actual GL submissions");
     enlarge_scene(argv[1]);
     /* Preserve the established Beetle numeric-key path with source origin
      * offset, native cutout and native STP authority. */

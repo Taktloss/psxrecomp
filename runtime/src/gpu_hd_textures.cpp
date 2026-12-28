@@ -535,13 +535,23 @@ namespace {
 constexpr uint32_t kResidencyMagic = 0x52444850u; /* "PHDR" */
 constexpr uint32_t kResidencyVersion = 2u;   /* 2: + the pack's identity */
 constexpr size_t kResidencyHeader = 16u;
+constexpr uint32_t kSeenMagic = 0x53444850u;   /* "PHDS": DuckStation-format uploads, each with its own hash */
 void put32(uint8_t* at, uint32_t v) { for (int i = 0; i < 4; ++i) at[i] = uint8_t(v >> (8 * i)); }
 uint32_t get32(const uint8_t* at) { uint32_t v = 0; for (int i = 0; i < 4; ++i) v |= uint32_t(at[i]) << (8 * i); return v; }
 }
 extern "C" int gpu_hd_textures_residency_save(uint8_t** data, size_t* size) {
     if (data) *data = nullptr;
     if (size) *size = 0;
-    if (!data || !size || !session || !session->beetle || !native_vram) return 0;
+    if (!data || !size || !session || !native_vram) return 0;
+    gl_renderer_render_thread_sync("hd_residency_save");
+    if (!session->beetle) {
+        uint8_t* seen = nullptr; size_t seen_size = 0;
+        if (!duck_texture_pack_seen_save(session->duck, &seen, &seen_size)) return 0;
+        uint8_t* out = static_cast<uint8_t*>(std::malloc(4u + seen_size));
+        if (out) { put32(out, kSeenMagic); std::memcpy(out + 4, seen, seen_size); *data = out; *size = 4u + seen_size; }
+        std::free(seen);
+        return out != nullptr;
+    }
     uint8_t* tracking = nullptr; size_t tracking_size = 0;
     if (!hd_texture_pack_tracking_state_save(session->beetle, &tracking, &tracking_size)) return 0;
     uint8_t* out = static_cast<uint8_t*>(std::malloc(kResidencyHeader + tracking_size));
@@ -555,7 +565,12 @@ extern "C" int gpu_hd_textures_residency_save(uint8_t** data, size_t* size) {
     return 1;
 }
 extern "C" int gpu_hd_textures_residency_load(const uint8_t* data, size_t size) {
-    if (!data || size < kResidencyHeader || !session || !session->beetle || !native_vram) return 0;
+    if (!data || size < 4u || !session || !native_vram) return 0;
+    gl_renderer_render_thread_sync("hd_residency_load");
+    if (!session->beetle)
+        return get32(data) == kSeenMagic &&
+               duck_texture_pack_seen_load(session->duck, data + 4, size - 4u, native_vram, kVramWords);
+    if (size < kResidencyHeader) return 0;
     if (get32(data) != kResidencyMagic || get32(data + 4) != kResidencyVersion) return 0;
     /* Saved with another pack: its residency names other uploads. */
     if (get32(data + 12) != hd_texture_pack_identity(session->beetle)) return 0;
@@ -748,7 +763,8 @@ static int find_draw(uint16_t tp, uint16_t cx, uint16_t cy,
 static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy, const int limits[4], uint32_t window,
                         int semi, GpuHdTextureImage* image, bool allow_gl_cache) {
     const int found = find_draw(tp, cx, cy, limits, window, semi, image, allow_gl_cache);
-    if (!found || shown.load(std::memory_order_relaxed)) return found;
+    /* The renderer takes hidden pictures too, to have them on the GPU. */
+    if (!found || allow_gl_cache || shown.load(std::memory_order_relaxed)) return found;
     gpu_hd_textures_release_image(image);   /* found all the same: decoding and enlarging go on */
     return 0;
 }

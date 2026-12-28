@@ -10,6 +10,7 @@
 #include <algorithm>
 #include <chrono>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <filesystem>
 #include <fstream>
@@ -307,6 +308,20 @@ void upload(const fs::path& root) {
     check(duck_texture_pack_match(pack.get(),&q,&match) == HD_TEXTURE_LOOKUP_FOUND,"an older state brings the upload back");
     auto fresh = create(root); duck_texture_pack_restage(fresh.get(),vram.data(),vram.size());
     check(duck_texture_pack_match(fresh.get(),&q,&match) == HD_TEXTURE_LOOKUP_NONE,"restage invents no upload it never saw");
+    /* A state loaded by a later run of the program: what was seen travels with it. */
+    uint8_t* seen = nullptr; size_t seen_size = 0;
+    check(duck_texture_pack_seen_save(pack.get(),&seen,&seen_size) && seen_size,"seen uploads are saved");
+    check(!duck_texture_pack_seen_load(fresh.get(),seen,seen_size-1,vram.data(),vram.size()),"a cut-off list is refused");
+    vram[257*1024+66] ^= 1;
+    duck_texture_pack_seen_load(fresh.get(),seen,seen_size,vram.data(),vram.size());
+    check(duck_texture_pack_match(fresh.get(),&q,&match) == HD_TEXTURE_LOOKUP_NONE,"a saved upload whose words differ is not brought back");
+    vram[257*1024+66] = kept;
+    check(duck_texture_pack_seen_load(fresh.get(),seen,seen_size,vram.data(),vram.size()),"seen uploads load in a new session");
+    check(duck_texture_pack_match(fresh.get(),&q,&match) == HD_TEXTURE_LOOKUP_FOUND,"and match at once");
+    std::vector<uint8_t> outside(seen,seen+seen_size); outside[0] = outside[1] = 0xff;
+    check(!duck_texture_pack_seen_load(fresh.get(),outside.data(),outside.size(),vram.data(),vram.size()),"a rectangle outside VRAM is refused");
+    check(duck_texture_pack_match(fresh.get(),&q,&match) == HD_TEXTURE_LOOKUP_FOUND,"a refused list changes nothing");
+    std::free(seen);
     auto reloaded = create(root); check(duck_texture_pack_copy_tracking(reloaded.get(),pack.get()),"tracking moves to a reloaded pack");
     duck_texture_pack_restage(reloaded.get(),vram.data(),vram.size());
     check(duck_texture_pack_match(reloaded.get(),&q,&match) == HD_TEXTURE_LOOKUP_FOUND,"a reloaded pack still knows the upload");

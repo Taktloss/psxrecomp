@@ -92,11 +92,11 @@ void gpu_hd_textures_reset_tracking(void);
  * Beetle-keyed upload rectangles seen this session whose restored words still
  * carry the same key. */
 void gpu_hd_textures_restage(void);
-/* Savestate sidecar: the Beetle upload residency at save time, bound to a
- * CRC of the whole native VRAM. Loading it after a restage restores the
- * identities only if the restored VRAM is exactly the VRAM they described,
- * so replacements match again without fabricating an upload. save returns 0
- * when there is nothing to keep (no Beetle-format session); free(*data). */
+/* Savestate sidecar. Beetle format: the upload residency at save time, bound to
+ * a CRC of the whole native VRAM; it loads only over exactly that VRAM.
+ * DuckStation format: the uploads seen, each checked against its own hash.
+ * Load after a restage; no upload is invented. save returns 0 when there is
+ * nothing to keep; free(*data). */
 int gpu_hd_textures_residency_save(uint8_t** data, size_t* size);
 int gpu_hd_textures_residency_load(const uint8_t* data, size_t size);
 
@@ -124,7 +124,9 @@ int gpu_hd_textures_acquire_draw(uint16_t texpage, uint16_t clut_x,
                                 GpuHdTextureImage* image);
 void gpu_hd_textures_release_image(GpuHdTextureImage* image);
 /* Renderer-thread variant: rgba may be NULL when the GL cache already owns
- * this immutable image. CPU callers use acquire_draw above. */
+ * this immutable image. CPU callers use acquire_draw above.
+ * Also returns hidden pictures (gpu_hd_textures_shown): put them on the GPU,
+ * draw the original. */
 int gpu_hd_textures_acquire_gl_draw(uint16_t texpage, uint16_t clut_x,
     uint16_t clut_y, const int limits[4], uint32_t texture_window,
     int semitransparent, GpuHdTextureImage* image);

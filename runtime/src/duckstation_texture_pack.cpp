@@ -13,6 +13,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <deque>
 #include <filesystem>
@@ -965,6 +966,39 @@ void duck_texture_pack_restage(DuckTexturePack* p, const uint16_t* vram, size_t 
             p->uploads.push_back({captured,r,0});
         }
     } catch (...) { duck_texture_pack_reset_tracking(p); }
+}
+/* One record: x, y, w, h (16 bit), hash (64 bit), little endian. */
+constexpr size_t kSeenBytes = 16;
+int duck_texture_pack_seen_save(const DuckTexturePack* p, uint8_t** data, size_t* size) {
+    if (data) *data = nullptr;
+    if (size) *size = 0;
+    if (!p || !data || !size || p->learned.empty()) return 0;
+    uint8_t* out = static_cast<uint8_t*>(std::malloc(p->learned.size()*kSeenBytes));
+    if (!out) return 0;
+    uint8_t* at = out;
+    const auto put = [&](uint64_t v, unsigned bytes) { while (bytes--) { *at++ = static_cast<uint8_t>(v); v >>= 8; } };
+    for (const auto& v : p->learned) { put(v.rect.x,2); put(v.rect.y,2); put(v.rect.w,2); put(v.rect.h,2); put(v.hash,8); }
+    *data = out; *size = p->learned.size()*kSeenBytes;
+    return 1;
+}
+int duck_texture_pack_seen_load(DuckTexturePack* p, const uint8_t* data, size_t size,
+                                const uint16_t* vram, size_t count) {
+    if (!p || !data || !size || size%kSeenBytes || size/kSeenBytes > kMaxLearned || !vram || count < kWords) return 0;
+    try {
+        std::vector<Learned> seen;
+        const auto get = [&](unsigned bytes) { uint64_t v = 0; for (unsigned i = 0; i < bytes; ++i) v |= uint64_t(*data++) << (8*i); return v; };
+        for (size_t i = 0; i < size/kSeenBytes; ++i) {
+            Learned v{};
+            v.rect.x = static_cast<unsigned>(get(2)); v.rect.y = static_cast<unsigned>(get(2));
+            v.rect.w = static_cast<unsigned>(get(2)); v.rect.h = static_cast<unsigned>(get(2));
+            v.hash = get(8);
+            if (!valid_rect(v.rect)) return 0;
+            seen.push_back(v);
+        }
+        for (const auto& v : seen) learn(*p,v.rect,v.hash);
+    } catch (...) { return 0; }
+    duck_texture_pack_restage(p,vram,count);
+    return 1;
 }
 int duck_texture_pack_copy_tracking(DuckTexturePack* destination, const DuckTexturePack* source) {
     if (!destination || !source) return 0;

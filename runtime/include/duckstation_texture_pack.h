@@ -133,6 +133,13 @@ void duck_texture_pack_reset_tracking(DuckTexturePack* pack);
  * then re-admit uploads seen earlier whose words are back at the same place.
  * Only uploads named by a replacement are remembered (bounded). */
 void duck_texture_pack_restage(DuckTexturePack* pack, const uint16_t* vram, size_t count);
+/* The uploads a restage would look for, as bytes to keep beside a savestate;
+ * free(*data). save returns 0 when there are none. load adds them to this
+ * session's own and restages: each counts only if its words hash the same, so
+ * a changed pack or another VRAM is harmless. 0: damaged, nothing changed. */
+int duck_texture_pack_seen_save(const DuckTexturePack* pack, uint8_t** data, size_t* size);
+int duck_texture_pack_seen_load(DuckTexturePack* pack, const uint8_t* data, size_t size,
+                                const uint16_t* vram, size_t count);
 /* Same-session reload only: clone immutable sources and owned observations
  * while the caller keeps native VRAM unchanged. Lookup/image caches remain
  * independent; only same-root filename deduplication history is shared.
