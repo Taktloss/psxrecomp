@@ -48,6 +48,15 @@ so the switch takes effect at once. It lasts until the game is closed and
 changes only your own picture. Another key: `HdTextures = <key>` under
 `[KeyMap]` in `config.ini`.
 
+## Pictures a game ships
+
+A title may ship replacement pictures of its own making in
+`mods/preloaded/textures/<game id>/`. The build puts them into
+`mods/bundled-textures/<game id>/`, and they are used whenever **Load
+replacements** is on. A picture with the same name in the player's folder wins;
+neither is ambiguous. Never ship pictures made from the game's artwork. A
+Beetle-format pack replaces them altogether.
+
 ## Install a pack
 
 1. Open the launcher's **Mods** page and enable **HD Textures**.

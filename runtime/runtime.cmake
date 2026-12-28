@@ -1292,6 +1292,7 @@ function(_psxrt_stage_mod_catalog target preloaded_dir)
     # Enumerated first so builtin selection can refuse an id the title both
     # excludes and overrides; still COPIED after the builtins (see below).
     set(_readme_copy "")
+    set(_texture_copy "")
     if(preloaded_dir STREQUAL "")
         # The missed-title tripwire. A title whose source tree carries a mod
         # catalog but does not declare it used to stage it itself into the
@@ -1351,6 +1352,14 @@ function(_psxrt_stage_mod_catalog target preloaded_dir)
                     "${preloaded_dir}/packages/${_id}"
                     "${_out}/mods/bundled/${_id}")
         endforeach()
+        # textures/<game id>/: replacement pictures the title ships, used below
+        # the player's own while HD Textures is on (docs/HD_TEXTURE_PACKS.md).
+        if(IS_DIRECTORY "${preloaded_dir}/textures")
+            set(_texture_copy
+                COMMAND ${CMAKE_COMMAND} -E copy_directory
+                    "${preloaded_dir}/textures"
+                    "${_out}/mods/bundled-textures")
+        endif()
         # mods/README.md used to arrive only as a side effect of copying the
         # whole mods/preloaded tree into mods/. Now that only packages/ is
         # staged, it has to be copied on purpose or it silently disappears.
@@ -1465,9 +1474,10 @@ function(_psxrt_stage_mod_catalog target preloaded_dir)
         # ALSO held everything the player had installed -- so a rebuild,
         # including the one a self-compiling setup release runs on the player's
         # own machine, deleted their mods without a word.
-        COMMAND ${CMAKE_COMMAND} -E rm -rf "${_out}/mods/bundled"
+        COMMAND ${CMAKE_COMMAND} -E rm -rf "${_out}/mods/bundled" "${_out}/mods/bundled-textures"
         COMMAND ${CMAKE_COMMAND} -E rm -rf ${_purge}
         ${_copy}
+        ${_texture_copy}
         ${_readme_copy}
         COMMENT "Staging mod catalog for ${target} (${_n_ids} package(s) -> mods/bundled)"
         VERBATIM)

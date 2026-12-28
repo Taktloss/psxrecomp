@@ -709,6 +709,38 @@ void copied_pack_ownership(const fs::path& root) {
     original.reset(); flush(elsewhere.get());
     check(dumps(root/"different").size() == 1,"different root does not share filename deduplication suppression");
 }
+/* Pictures a game ships lie below the player's own folder. */
+void base_folder(const fs::path& root) {
+    const char* name = "texpage-P4-3631D2A04EC85311-9CBCDEA9305D7528-64x256-4-2-8x2-P0-15.png";
+    std::vector<uint16_t> vram(1024*512);
+    place(vram,65,258,2,words(4)); place(vram,512,400,16,words(16));
+    char error[512]{};
+    const auto width = [&](DuckTexturePack* pack) {
+        auto q = query(vram,64,256,0,5,10,2,3); DuckTextureMatch match{};
+        if (duck_texture_pack_match(pack,&q,&match) != HD_TEXTURE_LOOKUP_FOUND) return 0u;
+        duck_texture_pack_request_decode(pack,match.entry_id);
+        auto pixels = decoded(pack,match.entry_id); const unsigned w = pixels.width;
+        duck_texture_pixels_release(&pixels); return w;
+    };
+    const auto ambiguous = [](DuckTexturePack* pack) {
+        DuckTexturePackInfo info{}; duck_texture_pack_get_info(pack,&info); return info.ambiguous_count;
+    };
+    png(root/"base"/"sub"/name,32,8);
+    auto empty = create(root/"empty");
+    check(duck_texture_pack_add_base(empty.get(),(root/"nowhere").u8string().c_str(),error,sizeof error) == 1 &&
+          width(empty.get()) == 0,"a missing base folder adds nothing");
+    empty = create(root/"empty");   /* folders are added before the first match */
+    check(duck_texture_pack_add_base(empty.get(),(root/"base").u8string().c_str(),error,sizeof error) == 1 &&
+          width(empty.get()) == 32,"a picture only the base has is used");
+    png(root/"own"/"replacements"/name,16,4);
+    auto own = create(root/"own");
+    check(duck_texture_pack_add_base(own.get(),(root/"base").u8string().c_str(),error,sizeof error) == 1 &&
+          width(own.get()) == 16 && ambiguous(own.get()) == 0,"the player's picture wins, nothing is ambiguous");
+    png(root/"own"/"replacements"/"again"/name,16,4);
+    auto twice = create(root/"own");
+    check(duck_texture_pack_add_base(twice.get(),(root/"base").u8string().c_str(),error,sizeof error) == 1 &&
+          width(twice.get()) == 0 && ambiguous(twice.get()) == 1,"twice in the player's folder stays ambiguous");
+}
 } // namespace
 
 int main(int argc, char** argv) {
@@ -719,7 +751,7 @@ int main(int argc, char** argv) {
         palettes(root/"palettes"); st_alias_duplicates(root/"keys"); failed_payloads(root/"invalid"); dumping(root/"dump");
         official_binary_oracle(root/"official-oracle"); defaults_and_options(root/"defaults");
         immutable_palettes_and_pages(root/"snapshots"); split_coalesce_copy_parts(root/"lifecycle"); copied_pack_ownership(root/"ownership");
-        resident_checkpoint(root/"resident"); preload(root/"preload"); preload_pool();
+        resident_checkpoint(root/"resident"); preload(root/"preload"); preload_pool(); base_folder(root/"base-folder");
         release_while_another_source_splits(root/"release-split");
         /* Every artifact is created beneath this fresh, explicitly named test
          * root. No user-provided paths participate in recursive cleanup. */

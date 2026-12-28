@@ -282,6 +282,8 @@ void dump_query(const HdTextureDrawQuery& query, int semi) {
 }
 }
 
+namespace { std::string base_folder; }
+extern "C" void gpu_hd_textures_set_base(const char* directory) { base_folder = directory ? directory : ""; }
 extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
                                           int dump, char* error, size_t capacity) {
     if (error && capacity) error[0] = 0;
@@ -306,6 +308,9 @@ extern "C" int gpu_hd_textures_configure(const char* root, int replacements,
             std::filesystem::create_directories(directory / "dumps");
         }
         if (!duck_texture_pack_create(root, &next->duck, error, capacity)) return 0;
+        char base_error[256]{};
+        if (!base_folder.empty() && !duck_texture_pack_add_base(next->duck, base_folder.c_str(), base_error, sizeof(base_error)))
+            std::fprintf(stderr, "psxrecomp: texture pack: %s\n", base_error);   /* the player's own still work */
         if (next->replacements) {
             /* Replacements decoded and resident before the game draws, within
              * kPreloadMaxBytes; the rest stays on the budgeted async path. */

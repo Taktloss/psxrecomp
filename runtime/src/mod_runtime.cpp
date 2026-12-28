@@ -1790,6 +1790,9 @@ bool mod_runtime_initialize(const std::filesystem::path& root,
         if (!std::isalnum(static_cast<unsigned char>(c)) && c != '-' && c != '_')
             c = '_';
     if (texture_game_id.empty()) texture_game_id = "game";
+    /* Pictures the title ships (its catalog's textures/<game id>); the
+     * player's folder wins. */
+    gpu_hd_textures_set_base((root / "bundled-textures" / texture_game_id).u8string().c_str());
     for (const auto& entry : s.manager.packages()) {
         const ModPackage* package = s.manager.selected_package(entry.first);
         if (!package || !std::any_of(package->targets.begin(), package->targets.end(),

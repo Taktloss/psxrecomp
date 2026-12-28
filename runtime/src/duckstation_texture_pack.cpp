@@ -755,6 +755,39 @@ uint64_t duck_texture_hash_rect(const uint16_t* vram, size_t count, uint16_t x, 
     return XXH3_64bits_digest(&state);
 }
 
+namespace {
+void add_images(DuckTexturePack& p, const fs::path& directory, bool base) {
+    std::error_code ec;
+    std::vector<fs::path> paths;
+    if (fs::is_directory(directory, ec)) {
+        size_t scanned = 0;
+        for (fs::recursive_directory_iterator it(directory, fs::directory_options::skip_permission_denied, ec), end;
+             !ec && it != end; it.increment(ec)) {
+            if (++scanned > kMaxEntries * 4) throw std::runtime_error("texture replacement directory scan limit exceeded");
+            if (it.depth() >= 16) { if (it->is_directory(ec)) it.disable_recursion_pending(); note(p, "replacement nesting exceeds 16 levels"); }
+            if (it->is_regular_file(ec)) {
+                const std::string name = it->path().filename().u8string();
+                if (name.rfind("texupload-", 0) != 0 && name.rfind("texpage-", 0) != 0 && name.rfind("vram-write-", 0) != 0) continue;
+                if (!image_extension(it->path())) { note(p, "unsupported replacement image format"); continue; }
+                if (paths.size() >= kMaxEntries) throw std::runtime_error("texture replacement file limit (262144) exceeded");
+                paths.push_back(it->path());
+            }
+        }
+        if (ec) throw std::runtime_error("cannot scan replacement directory: " + ec.message());
+    } else if (ec && ec != std::errc::no_such_file_or_directory) {
+        throw std::runtime_error("cannot inspect replacement directory: " + ec.message());
+    }
+    std::sort(paths.begin(), paths.end());
+    const size_t own = p.entries.size();
+    for (const auto& path : paths) {
+        DuckTextureKey k{};
+        if (!duck_texture_parse_name(path.filename().u8string().c_str(), &k)) { note(p, "invalid or unsupported replacement filename"); continue; }
+        const auto known = base ? p.by_name.find(stem(k)) : p.by_name.end();
+        if (known == p.by_name.end() || known->second >= own) add_entry(p, k, path);
+    }
+}
+}
+
 int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* error, size_t capacity) {
     if (out) *out = nullptr;
     if (!out || !root || !root[0]) { error_text(error, capacity, "texture pack root is unset"); return 0; }
@@ -767,35 +800,16 @@ int duck_texture_pack_create(const char* root, DuckTexturePack** out, char* erro
         if (lower(input.filename().u8string()) == "replacements") { p->replacements = input; input = input.parent_path(); }
         else p->replacements = input / "replacements";
         p->root = input.u8string(); p->dumps = input / "dumps";
-        std::vector<fs::path> paths;
-        if (fs::is_directory(p->replacements, ec)) {
-            size_t scanned = 0;
-            for (fs::recursive_directory_iterator it(p->replacements, fs::directory_options::skip_permission_denied, ec), end;
-                 !ec && it != end; it.increment(ec)) {
-                if (++scanned > kMaxEntries * 4) throw std::runtime_error("texture replacement directory scan limit exceeded");
-                if (it.depth() >= 16) { if (it->is_directory(ec)) it.disable_recursion_pending(); note(*p, "replacement nesting exceeds 16 levels"); }
-                if (it->is_regular_file(ec)) {
-                    const std::string name = it->path().filename().u8string();
-                    if (name.rfind("texupload-", 0) != 0 && name.rfind("texpage-", 0) != 0 && name.rfind("vram-write-", 0) != 0) continue;
-                    if (!image_extension(it->path())) { note(*p, "unsupported replacement image format"); continue; }
-                    if (paths.size() >= kMaxEntries) throw std::runtime_error("texture replacement file limit (262144) exceeded");
-                    paths.push_back(it->path());
-                }
-            }
-            if (ec) { error_text(error, capacity, "cannot scan replacement directory: " + ec.message()); return 0; }
-        } else if (ec && ec != std::errc::no_such_file_or_directory) {
-            error_text(error, capacity, "cannot inspect replacement directory: " + ec.message()); return 0;
-        }
-        std::sort(paths.begin(), paths.end());
-        for (const auto& path : paths) {
-            DuckTextureKey k{};
-            if (duck_texture_parse_name(path.filename().u8string().c_str(), &k)) add_entry(*p, k, path);
-            else note(*p, "invalid or unsupported replacement filename");
-        }
+        add_images(*p, p->replacements, false);
         load_config(*p, input / "config.yaml");
         *out = p.release(); return 1;
     } catch (const std::exception& e) { error_text(error, capacity, e.what()); return 0; }
       catch (...) { error_text(error, capacity, "texture pack allocation failed"); return 0; }
+}
+int duck_texture_pack_add_base(DuckTexturePack* p, const char* directory, char* error, size_t capacity) {
+    if (!p || !directory || !directory[0]) { error_text(error, capacity, "texture base folder is unset"); return 0; }
+    try { add_images(*p, fs::u8path(directory), true); return 1; }
+    catch (const std::exception& e) { error_text(error, capacity, e.what()); return 0; }
 }
 void duck_texture_pack_destroy(DuckTexturePack* p) {
     if (p) { duck_texture_pack_flush_dumps(p,nullptr,0); delete p; }

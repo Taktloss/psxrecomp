@@ -14,6 +14,10 @@ extern "C" {
  * Empty root with both options off clears the current session. */
 int gpu_hd_textures_configure(const char* root, int replacements_enabled,
                              int dump_enabled, char* error, size_t capacity);
+/* A folder of pictures the game ships, below the player's own: used from the
+ * next configure on, for packs in DuckStation's format. NULL or a missing
+ * folder: none. Never written to. */
+void gpu_hd_textures_set_base(const char* directory);
 /* Installer-only scan; never changes the active renderer session or user files.
  * Checks declared target and every replacement image; not full-game coverage. */
 int gpu_hd_textures_validate_install(const char* input, const char* game_id,

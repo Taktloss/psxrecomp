@@ -95,6 +95,11 @@ typedef struct DuckTexturePixels {
  * diagnosed. Upstream config.yaml keys are root-level scalar options. */
 int duck_texture_pack_create(const char* root, DuckTexturePack** out_pack,
                              char* error, size_t error_capacity);
+/* Add the images of another folder below the pack's own: a name the pack
+ * already has is skipped and never counts as ambiguous. A missing folder adds
+ * nothing. Before any match or decode only. 1 on success. */
+int duck_texture_pack_add_base(DuckTexturePack* pack, const char* directory,
+                               char* error, size_t error_capacity);
 void duck_texture_pack_destroy(DuckTexturePack* pack);
 void duck_texture_pack_get_info(const DuckTexturePack* pack,
                                 DuckTexturePackInfo* out_info);
