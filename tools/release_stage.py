@@ -1030,11 +1030,13 @@ def stage_mods(build_path, stage, runtime_target=None, catalog_manifest=None,
         shutil.rmtree(staged_mods)
     shutil.copytree(mods_src, staged_mods, symlinks=True)
 
-    # mods/bundled is build output and ships. Two things under mods/ belong to
+    # mods/bundled is build output and ships. Three things under mods/ belong to
     # THIS MACHINE and must never reach a release: installed/ holds .psxmod
     # archives the developer installed as a player would, and state.toml is
     # their own enable/disable selection over a catalog that ships default-off.
-    shutil.rmtree(os.path.join(staged_mods, 'installed'), ignore_errors=True)
+    # texture-packs/ holds their texture dumps and pictures made from their disc.
+    for d in ('installed', 'texture-packs'):
+        shutil.rmtree(os.path.join(staged_mods, d), ignore_errors=True)
     for f in ('state.toml', 'state.toml.tmp'):
         try:
             os.remove(os.path.join(staged_mods, f))

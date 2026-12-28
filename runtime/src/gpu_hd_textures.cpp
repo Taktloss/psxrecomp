@@ -612,7 +612,9 @@ extern "C" void gpu_hd_textures_track_upload(int x, int y, int width, int height
 }
 extern "C" void gpu_hd_textures_restage(void) {
     gpu_hd_textures_reset_tracking();
-    if (!session || !session->beetle || !native_vram) return;
+    if (!session || !native_vram) return;
+    duck_texture_pack_restage(session->duck, native_vram, kVramWords);
+    if (!session->beetle) return;
     /* Only a rectangle whose restored words still hash to a replacement key
      * becomes resident again: the same words at the same place as an upload
      * this session saw, so no identity is invented. */
@@ -663,7 +665,10 @@ FileResult acquire_file(const HdTextureDrawQuery& query, int semi, GpuHdTextureI
                     image->stride = image->width * 4u;
                 } else {
                     duck_texture_pack_request_decode(session->duck, match.entry_id);
-                    if (duck_texture_pack_acquire_decoded(session->duck, match.entry_id, &lease->duck) != HD_TEXTURE_LOOKUP_FOUND) return FileResult::Pending;
+                    const int decoded = duck_texture_pack_acquire_decoded(session->duck, match.entry_id, &lease->duck);
+                    /* A broken file counts as no file: the draw is enlarged instead. */
+                    if (decoded == HD_TEXTURE_LOOKUP_ERROR) return FileResult::None;
+                    if (decoded != HD_TEXTURE_LOOKUP_FOUND) return FileResult::Pending;
                     image->rgba = lease->duck.rgba; image->width = lease->duck.width;
                     image->height = lease->duck.height; image->stride = lease->duck.stride;
                 }
@@ -680,11 +685,13 @@ FileResult acquire_file(const HdTextureDrawQuery& query, int semi, GpuHdTextureI
                  * Partial compositions still check for newly ready parts. */
                 lease->composition = find_composition(signature, full_mask);
                 if (!lease->composition) {
-                    DecodedParts decoded; size_t ready = 0;
+                    DecodedParts decoded; size_t ready = 0, broken = 0;
                     for (size_t i = 0; i < count; ++i) {
                         duck_texture_pack_request_decode(session->duck, matches[i].entry_id);
-                        if (duck_texture_pack_acquire_decoded(session->duck, matches[i].entry_id, &decoded.pixels[i]) == HD_TEXTURE_LOOKUP_FOUND) ++ready;
+                        const int part = duck_texture_pack_acquire_decoded(session->duck, matches[i].entry_id, &decoded.pixels[i]);
+                        ready += part == HD_TEXTURE_LOOKUP_FOUND; broken += part == HD_TEXTURE_LOOKUP_ERROR;
                     }
+                    if (broken == count) return FileResult::None;
                     if (!ready) return FileResult::Pending;
                     lease->composition = compose(query, matches, decoded, count, std::move(signature), palette);
                 }

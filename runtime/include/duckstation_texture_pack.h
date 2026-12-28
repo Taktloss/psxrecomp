@@ -129,6 +129,10 @@ void duck_texture_pack_invalidate(DuckTexturePack* pack,
                                   uint16_t x, uint16_t y,
                                   uint16_t width_words, uint16_t height);
 void duck_texture_pack_reset_tracking(DuckTexturePack* pack);
+/* All of VRAM was replaced at once (savestate, rewind, rollback): start over,
+ * then re-admit uploads seen earlier whose words are back at the same place.
+ * Only uploads named by a replacement are remembered (bounded). */
+void duck_texture_pack_restage(DuckTexturePack* pack, const uint16_t* vram, size_t count);
 /* Same-session reload only: clone immutable sources and owned observations
  * while the caller keeps native VRAM unchanged. Lookup/image caches remain
  * independent; only same-root filename deduplication history is shared.

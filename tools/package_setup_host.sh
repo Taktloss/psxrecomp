@@ -350,11 +350,12 @@ copy_runtime_dir() {
   if command -v rsync >/dev/null 2>&1; then
     rsync -a --exclude 'state.toml' --exclude 'state.toml.tmp' \
       --exclude 'installed' --exclude 'installed/***' \
+      --exclude 'texture-packs' --exclude 'texture-packs/***' \
       "${EXE_DIR}/${name}/" "${STAGE}/${name}/"
   else
     cp -a "${EXE_DIR}/${name}/." "${STAGE}/${name}/"
     rm -f "${STAGE}/${name}/state.toml" "${STAGE}/${name}/state.toml.tmp"
-    rm -rf "${STAGE}/${name}/installed"
+    rm -rf "${STAGE}/${name}/installed" "${STAGE}/${name}/texture-packs"
   fi
   echo "staged runtime dir ${name}/"
 }

@@ -714,6 +714,26 @@ static void enlarge_scene(const char* root) {
         gpu_hd_textures_release_image(&image);gr_hd_texture_frame();SDL_Delay(1);
     }
     check(file>0,"an own file wins over enlarging");
+    /* A broken file counts as no file: the same draw is enlarged. */
+    DuckTextureKey key={0};char stem[256],good[2048],aside[2048];
+    key.source_hash=duck_texture_hash_words_le(part_p4_words,2);
+    key.source_width_words=2;key.source_height=1;key.width=4;key.height=1;
+    key.depth=HD_TEXTURE_DEPTH_4BPP;key.kind=DUCK_TEXTURE_UPLOAD;
+    key.palette_max=1;key.palette_hash=duck_texture_hash_words_le(part_palette,2);
+    check(duck_texture_format_name(&key,stem,sizeof(stem)),"broken fixture filename");
+    snprintf(good,sizeof(good),"%s/replacements/%s.png",root,stem);snprintf(aside,sizeof(aside),"%s/aside.bin",root);
+    remove(aside);check(!rename(good,aside),"set the good picture aside");
+    FILE* junk=fopen(good,"wb");if(junk){fputs("not a picture",junk);fclose(junk);}
+    check(gpu_hd_textures_configure(root,1,0,error,sizeof(error))&&gpu_hd_textures_set_enlarge(2),"session with a broken picture opens");
+    state();gr_vram_transfer_in(0,300,16,1,part_palette);gr_vram_transfer_in(832,16,2,1,part_p4_words);
+    int stand_in=0;const int two_rows[4]={0,16,1,17};   /* one row alone is never enlarged */
+    for(int i=0;i<200&&!stand_in;++i) {
+        if(gpu_hd_textures_acquire_draw(13u,0,300,two_rows,0,0,&image)) stand_in=image.enlarged;
+        gpu_hd_textures_release_image(&image);gr_hd_texture_frame();SDL_Delay(2);
+    }
+    check(stand_in,"a broken picture is enlarged instead");
+    remove(good);check(!rename(aside,good),"put the good picture back");
+    check(gpu_hd_textures_configure(root,1,0,error,sizeof(error)),"good session opens again");
 
     /* Works without replacements, and off is exactly the native picture. */
     check(gpu_hd_textures_configure(root,0,0,error,sizeof(error))&&!gpu_hd_textures_active(),"nothing on, not active");
@@ -833,8 +853,8 @@ int main(int argc,char** argv) {
     gr_vram_upload_set_open(0);   /* GP1(01h) aborts it */
     gr_vram_transfer_in(512,0,4,4,source_words);
     gl_renderer_restage_vram_after_savestate();
-    check(!gpu_hd_textures_acquire_draw(texture_page,0,0,bounds,0,0,&lease),
-          "savestate restage cannot fabricate original upload identity");
+    check(gpu_hd_textures_acquire_draw(texture_page,0,0,bounds,0,0,&lease),
+          "savestate restage keeps an upload whose words are unchanged");
     gpu_hd_textures_release_image(&lease);
     gr_vram_transfer_in(512,0,4,4,source_words);
     check(gpu_hd_textures_acquire_draw(texture_page,0,0,bounds,0,0,&lease),

@@ -41,6 +41,7 @@ namespace {
 constexpr size_t kWords = 1024u * 512u;
 constexpr size_t kMaxEntries = 262144;
 constexpr size_t kMaxUploads = 8192;
+constexpr size_t kMaxLearned = 2048;
 constexpr size_t kMaxRectCache = 256;
 constexpr size_t kMaxDumps = 8192;
 constexpr size_t kMaxDumpQueue = 8;
@@ -164,6 +165,7 @@ struct Source {
     bool dump_dirty = false;
 };
 struct Upload { std::shared_ptr<Source> source; Rect active{}; unsigned splits = 0; };
+struct Learned { Rect rect{}; uint64_t hash = 0; };
 struct PageSource { std::shared_ptr<Source> source; uint8_t depth = 0; uint16_t clut_x = 0, clut_y = 0; };
 struct CopyUpdate { Rect original, active; unsigned splits; };
 struct RectHash { Rect rect; uint64_t hash; const uint16_t* vram; };
@@ -349,6 +351,7 @@ struct DuckTexturePack {
     std::array<std::unordered_map<uint64_t, PageGroup>, 3> page_groups;
     std::unordered_map<std::string, size_t> by_name;
     std::vector<Upload> uploads;
+    std::vector<Learned> learned;   /* uploads named by a replacement, oldest first */
     std::vector<PageSource> pages;
     std::deque<std::shared_ptr<Source>> sources;
     std::vector<CopyUpdate> copy_updates;
@@ -632,6 +635,24 @@ std::shared_ptr<Source> capture_source(DuckTexturePack& p, Rect rect, const uint
     source->hash = duck_texture_hash_words_le(source->words.data(),source->words.size());
     p.snapshot_bytes += bytes; p.sources.push_back(source);
     return source;
+}
+/* Bounded by count and by area: a restage hashes at most one VRAM's worth of
+ * words, however many uploads the pack names (oldest dropped first). */
+void learn(DuckTexturePack& p, Rect rect, uint64_t hash) {
+    bool named = false;
+    for (const auto& by_depth : p.uploads_by_hash) named = named || by_depth.count(hash);
+    if (!named) return;
+    const auto same = [&](const Learned& v) { return v.hash == hash && v.rect.x == rect.x && v.rect.y == rect.y && v.rect.w == rect.w && v.rect.h == rect.h; };
+    const auto at = std::find_if(p.learned.begin(),p.learned.end(),same);
+    if (at != p.learned.end()) { std::rotate(at,at+1,p.learned.end()); return; }
+    p.learned.push_back({rect,hash});
+    size_t area = 0, first = p.learned.size();
+    while (first > 0 && p.learned.size()-first < kMaxLearned) {
+        const auto& r = p.learned[first-1].rect; area += size_t(r.w)*r.h;
+        if (area > kWords) break;
+        --first;
+    }
+    p.learned.erase(p.learned.begin(),p.learned.begin()+first);
 }
 bool record_usage(DuckTexturePack& p, Source& source, Rect global, const HdTextureDrawQuery& q, bool semi) {
     source.used = true;
@@ -926,6 +947,25 @@ void duck_texture_pack_reset_tracking(DuckTexturePack* p) {
     if (flushed) { p->sources.clear(); p->snapshot_bytes = 0; p->palette_records = 0; }
     p->rect_cache.clear(); p->match_cache.clear(); ++p->revision;
 }
+void duck_texture_pack_restage(DuckTexturePack* p, const uint16_t* vram, size_t count) {
+    duck_texture_pack_reset_tracking(p);
+    if (!p || !vram || count < kWords) return;
+    try {
+        std::vector<uint16_t> words;
+        /* Newest first: where two of them overlap, only the later one counts. */
+        for (auto known = p->learned.rbegin(); known != p->learned.rend(); ++known) {
+            const Rect& r = known->rect;
+            if (std::any_of(p->uploads.begin(),p->uploads.end(),[&](const Upload& u) { return intersects(u.active,r); })) continue;
+            words.resize(size_t(r.w)*r.h);
+            for (unsigned y = 0; y < r.h; ++y)
+                std::copy_n(vram+(r.y+y)*1024+r.x,r.w,words.data()+size_t(y)*r.w);
+            if (duck_texture_hash_words_le(words.data(),words.size()) != known->hash) continue;
+            auto captured = capture_source(*p,r,vram,DUCK_TEXTURE_UPLOAD);
+            if (!captured) return;
+            p->uploads.push_back({captured,r,0});
+        }
+    } catch (...) { duck_texture_pack_reset_tracking(p); }
+}
 int duck_texture_pack_copy_tracking(DuckTexturePack* destination, const DuckTexturePack* source) {
     if (!destination || !source) return 0;
     if (destination == source) return 1;
@@ -951,6 +991,8 @@ int duck_texture_pack_copy_tracking(DuckTexturePack* destination, const DuckText
         destination->pages.swap(pages); destination->sources.swap(sources);
         destination->snapshot_bytes = bytes; destination->palette_records = records;
         if (destination->root == source->root) destination->dump_history = source->dump_history;
+        for (const auto& known : source->learned) learn(*destination,known.rect,known.hash);
+        for (const auto& upload : destination->uploads) learn(*destination,upload.source->rect,upload.source->hash);
         destination->copy_updates.clear(); destination->copy_pending = false;
         destination->rect_cache.clear();
         destination->match_cache.clear();
@@ -974,13 +1016,14 @@ int duck_texture_pack_track_upload(DuckTexturePack* p, uint16_t x, uint16_t y, u
                 p->uploads.pop_back(); retire_unused(*p);
                 auto merged = capture_source(*p,combined,vram,DUCK_TEXTURE_UPLOAD);
                 if (!merged) return 0;
-                p->uploads.push_back({merged,combined,0}); p->match_cache.clear(); return 1;
+                p->uploads.push_back({merged,combined,0}); p->match_cache.clear();
+                learn(*p,combined,merged->hash); return 1;
             }
         }
         auto captured = capture_source(*p,written,vram,DUCK_TEXTURE_UPLOAD);
         if (!captured) return 0;
         p->uploads.push_back({captured,written,0});
-        p->match_cache.clear(); return 1;
+        p->match_cache.clear(); learn(*p,written,captured->hash); return 1;
     } catch (...) { return 0; }
 }
 int duck_texture_pack_begin_copy(DuckTexturePack* p, uint16_t sx, uint16_t sy, uint16_t dx, uint16_t dy,

@@ -294,6 +294,22 @@ void upload(const fs::path& root) {
     duck_texture_pack_track_upload(pack.get(),66,257,4,2,vram.data(),vram.size());
     duck_texture_pack_reset_tracking(pack.get());
     check(duck_texture_pack_match(pack.get(),&q,&match) == HD_TEXTURE_LOOKUP_NONE,"savestate/reset clears upload identity");
+    /* A restage (savestate, rewind, rollback) keeps an upload this session saw,
+     * as long as the restored words are the same at the same place. */
+    duck_texture_pack_track_upload(pack.get(),66,257,4,2,vram.data(),vram.size());
+    duck_texture_pack_restage(pack.get(),vram.data(),vram.size());
+    check(duck_texture_pack_match(pack.get(),&q,&match) == HD_TEXTURE_LOOKUP_FOUND,"restage re-admits an unchanged upload");
+    const uint16_t kept = vram[257*1024+66]; vram[257*1024+66] ^= 1;
+    duck_texture_pack_restage(pack.get(),vram.data(),vram.size());
+    check(duck_texture_pack_match(pack.get(),&q,&match) == HD_TEXTURE_LOOKUP_NONE,"restage drops an upload whose words differ");
+    vram[257*1024+66] = kept;
+    duck_texture_pack_restage(pack.get(),vram.data(),vram.size());
+    check(duck_texture_pack_match(pack.get(),&q,&match) == HD_TEXTURE_LOOKUP_FOUND,"an older state brings the upload back");
+    auto fresh = create(root); duck_texture_pack_restage(fresh.get(),vram.data(),vram.size());
+    check(duck_texture_pack_match(fresh.get(),&q,&match) == HD_TEXTURE_LOOKUP_NONE,"restage invents no upload it never saw");
+    auto reloaded = create(root); check(duck_texture_pack_copy_tracking(reloaded.get(),pack.get()),"tracking moves to a reloaded pack");
+    duck_texture_pack_restage(reloaded.get(),vram.data(),vram.size());
+    check(duck_texture_pack_match(reloaded.get(),&q,&match) == HD_TEXTURE_LOOKUP_FOUND,"a reloaded pack still knows the upload");
     check(!duck_texture_pack_track_upload(pack.get(),1023,0,2,1,vram.data(),vram.size()),"wrapped upload explicitly falls back");
 }
 
