@@ -2,6 +2,7 @@
  * no seam between separately enlarged pieces. */
 #include "hd_texture_enlarge.h"
 
+#include <algorithm>
 #include <array>
 #include <chrono>
 #include <cmath>
@@ -82,6 +83,36 @@ int main() {
             else { ++blue; CHECK(two[i + 3] == 128 && two[i] <= 5 && two[i + 2] >= 250); }
         }
         CHECK(red && blue);
+
+        /* Two opaque colors, one brighter in red and green, the other in blue:
+         * every pixel lies between them. A third color would be a rim. */
+        const std::array<double, 3> yellow{230, 220, 110}, sky{30, 90, 170};
+        const std::function<bool(int, int)> edges[3] = {
+            [](int x, int) { return x < 8; }, [](int x, int y) { return x * 2 + y < 24; },
+            [](int x, int y) { return (x >> 2) + (y >> 2) < 4; }};
+        for (const auto& first : edges) {
+            const auto r = enlarge(16, 16, f, [&](int x, int y) {
+                return first(x, y) ? Pixel{230, 220, 110, 255} : Pixel{30, 90, 170, 255}; });
+            double worst = 0;
+            for (size_t i = 0; i < r.size(); i += 4) {
+                double along = 0, length = 0;
+                for (int c = 0; c < 3; ++c) {
+                    along += (r[i + c] - yellow[c]) * (sky[c] - yellow[c]);
+                    length += (sky[c] - yellow[c]) * (sky[c] - yellow[c]);
+                }
+                along = std::min(1., std::max(0., along / length));
+                for (int c = 0; c < 3; ++c)
+                    worst = std::max(worst, std::abs(r[i + c] - (yellow[c] + along * (sky[c] - yellow[c]))));
+            }
+            std::printf("two colors %ux: %.1f levels off\n", f, worst);
+            CHECK(worst <= 6);
+        }
+        /* Three colors at a corner: no channel leaves the range they span. */
+        const auto corner = enlarge(16, 16, f, [](int x, int y) {
+            return y < 8 ? Pixel{200, 60, 90, 255} : x < 8 ? Pixel{70, 190, 60, 255} : Pixel{90, 80, 210, 255}; });
+        for (size_t i = 0; i < corner.size(); i += 4)
+            CHECK(corner[i] >= 69 && corner[i] <= 201 && corner[i + 1] >= 59 && corner[i + 1] <= 191 &&
+                  corner[i + 2] >= 59 && corner[i + 2] <= 211);
 
         /* Two pieces with each other in their borders equal the whole. */
         const auto whole = enlarge(32, 24, f, noise);

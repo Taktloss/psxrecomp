@@ -71,12 +71,13 @@ struct Plane {
     const float* row(int y) const { return data.data() + size_t(y + kMargin) * stride() + kMargin; }
 };
 
-void resample(const Plane& in, const Kernel& kernel, int factor, std::vector<float>& out) {
+/* Source rows from..to-1. */
+void resample(const Plane& in, const Kernel& kernel, int factor, int from, int to, std::vector<float>& out) {
     const int width = in.width, out_width = width * factor;
-    out.resize(size_t(out_width) * in.height * factor);
+    out.resize(size_t(out_width) * (to - from) * factor);
     std::vector<float> line(size_t(width) + 2 * kReach);
     float* const middle = line.data() + kReach;
-    for (int y = 0; y < in.height; ++y) for (int py = 0; py < factor; ++py) {
+    for (int y = from; y < to; ++y) for (int py = 0; py < factor; ++py) {
         std::fill(line.begin(), line.end(), 0.f);
         for (int tap = -kReach; tap <= kReach; ++tap) {
             const float w = kernel.phase[py][tap + kReach];
@@ -84,7 +85,7 @@ void resample(const Plane& in, const Kernel& kernel, int factor, std::vector<flo
             const float* source = in.row(y + tap);
             for (int x = -kReach; x < width + kReach; ++x) middle[x] += w * source[x];
         }
-        float* target = out.data() + (size_t(y) * factor + py) * out_width;
+        float* target = out.data() + (size_t(y - from) * factor + py) * out_width;
         for (int px = 0; px < factor; ++px) {
             const auto& k = kernel.phase[px];
             for (int x = 0; x < width; ++x) {
@@ -95,6 +96,11 @@ void resample(const Plane& in, const Kernel& kernel, int factor, std::vector<flo
         }
     }
 }
+
+/* Plain comparisons: these vectorize without -ffast-math. */
+inline float smaller(float a, float b) { return a < b ? a : b; }
+inline float larger(float a, float b) { return a > b ? a : b; }
+inline float clamped(float v, float least, float most) { return smaller(larger(v, least), most); }
 
 template <class Pick> Plane neighbourhood(const Plane& in, Pick pick) {
     Plane across(in.width, in.height), out(in.width, in.height);
@@ -139,12 +145,12 @@ bool hd_texture_enlarge(const uint8_t* source, uint32_t width, uint32_t height,
         Plane mask(w, h);
         for (int y = -kMargin; y < h + kMargin; ++y) for (int x = -kMargin; x < w + kMargin; ++x)
             mask.row(y)[x] = class_of(at(x, y)[3]) == c ? 1.f : 0.f;
-        resample(mask, kernels.rounded, f, share);
+        resample(mask, kernels.rounded, f, 0, h, share);
         if (best.empty()) { best = share; std::fill(chosen.begin(), chosen.end(), uint8_t(c)); continue; }
         for (size_t i = 0; i < pixels; ++i) if (share[i] > best[i]) { best[i] = share[i]; chosen[i] = uint8_t(c); }
     }
 
-    std::vector<float> smooth, rounded, low, high;
+    std::array<std::vector<float>, 3> smooth, rounded, low, high;
     for (int c = 1; c < 3; ++c) {   /* cutout has no color */
         if (!present[c]) continue;
         /* Texels of other classes take the color of the nearest texels of
@@ -164,25 +170,64 @@ bool hd_texture_enlarge(const uint8_t* source, uint32_t width, uint32_t height,
             }
             if (count) for (int i = 0; i < 3; ++i) color[i].row(y)[x] = static_cast<float>(sum[i]) / count;
         }
-        for (int i = 0; i < 3; ++i) {
-            resample(color[i], kernels.smooth, f, smooth);
-            resample(color[i], kernels.rounded, f, rounded);
-            resample(neighbourhood(color[i], [](float a, float b) { return a < b ? a : b; }), kernels.linear, f, low);
-            resample(neighbourhood(color[i], [](float a, float b) { return a > b ? a : b; }), kernels.linear, f, high);
-            for (size_t p = 0; p < pixels; ++p) {
-                if (chosen[p] != c) continue;
-                const float span = high[p] - low[p];
-                float value = smooth[p];
-                /* Only hard edges: nothing below 80 levels between
-                 * neighbours, everything from 160. */
-                const float hard = std::clamp((span - 80.f) / 80.f, 0.f, 1.f);
-                if (hard > 0) {
-                    const float t = std::clamp((rounded[p] - low[p]) / span, 0.f, 1.f);
-                    float steep = std::clamp((t - 0.5f) * f * 0.75f + 0.5f, 0.f, 1.f);
-                    steep = steep * steep * (3 - 2 * steep);
-                    value = value * (1 - hard) + (low[p] + steep * span) * hard;
+        std::vector<Plane> minima, maxima;
+        for (const Plane& plane : color) {
+            minima.push_back(neighbourhood(plane, smaller));
+            maxima.push_back(neighbourhood(plane, larger));
+        }
+        /* The channel that differs most decides where an edge runs, for all
+         * three: on their own they would cross it at different places and
+         * leave a rim in a color of neither side. Blocks without branches,
+         * for the vectorizer. */
+        constexpr size_t kBlock = 256;
+        const size_t row = size_t(w) * f * f;   /* pixels made from one source row */
+        for (int y = 0; y < h; ++y) {
+            for (int i = 0; i < 3; ++i) {
+                resample(color[i], kernels.smooth, f, y, y + 1, smooth[i]);
+                resample(color[i], kernels.rounded, f, y, y + 1, rounded[i]);
+                resample(minima[i], kernels.linear, f, y, y + 1, low[i]);
+                resample(maxima[i], kernels.linear, f, y, y + 1, high[i]);
+            }
+            const size_t first = y * row;
+            for (size_t from = 0; from < row; from += kBlock) {
+                const size_t count = std::min(kBlock, row - from);
+                float span[kBlock], least[kBlock], lead[kBlock], hard[kBlock], closer[kBlock], value[kBlock];
+                std::fill(span, span + count, -1.f);
+                for (int i = 0; i < 3; ++i) {
+                    const float *l = low[i].data() + from, *h = high[i].data() + from, *r = rounded[i].data() + from;
+                    for (size_t n = 0; n < count; ++n) {
+                        const float own = h[n] - l[n];
+                        const bool more = own > span[n];
+                        least[n] = more ? l[n] : least[n];
+                        lead[n] = more ? r[n] : lead[n];
+                        span[n] = more ? own : span[n];
+                    }
                 }
-                out[p * 4 + i] = static_cast<uint8_t>(std::clamp(value + 0.5f, 0.f, 255.f));
+                for (size_t n = 0; n < count; ++n) {
+                    /* Only hard edges: nothing below 80 levels between
+                     * neighbours, everything from 160. */
+                    hard[n] = clamped((span[n] - 80.f) / 80.f, 0.f, 1.f);
+                    const float t = clamped((lead[n] - least[n]) / larger(span[n], 1.f), 0.f, 1.f);
+                    /* How far from the nearer side, and how much of that stays. */
+                    const float away = smaller(t, 1 - t);
+                    const float steep = larger((away - 0.5f) * f * 0.75f + 0.5f, 0.f);
+                    closer[n] = steep * steep * (3 - 2 * steep) / larger(away, 1e-6f);
+                }
+                for (int i = 0; i < 3; ++i) {
+                    const float *l = low[i].data() + from, *h = high[i].data() + from;
+                    const float *r = rounded[i].data() + from, *s = smooth[i].data() + from;
+                    for (size_t n = 0; n < count; ++n) {
+                        /* Never beyond the neighbours: overshoot is a rim too. */
+                        const float soft = clamped(s[n], l[n], h[n]), round = clamped(r[n], l[n], h[n]);
+                        const float near = round - l[n] > h[n] - round ? h[n] : l[n];
+                        const float edge = near + (round - near) * closer[n];
+                        value[n] = clamped(soft + (edge - soft) * hard[n] + 0.5f, 0.f, 255.f);
+                    }
+                    const uint8_t* const own = chosen.data() + first + from;
+                    uint8_t* const target = out.data() + (first + from) * 4 + i;
+                    for (size_t n = 0; n < count; ++n)
+                        target[n * 4] = own[n] == c ? static_cast<uint8_t>(static_cast<int>(value[n])) : target[n * 4];
+                }
             }
         }
     }
