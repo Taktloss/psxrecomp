@@ -10728,6 +10728,8 @@ static void handle_hd_textures(int id, const char *json)
     const int dump = json_get_int(json, "dump", -1);
     const int reload = json_get_int(json, "reload", 0);
     const int enlarge = json_get_int(json, "enlarge", -1);
+    const int shown = json_get_int(json, "shown", -1);
+    if (shown != -1) gpu_hd_textures_set_shown(shown);
     if (replacements != -1 || dump != -1 || reload || enlarge != -1) {
         if ((replacements < -1 || replacements > 1) || (dump < -1 || dump > 1)) {
             send_err(id, "replacements and dump must be 0 or 1"); return;
@@ -10759,7 +10761,7 @@ static void handle_hd_textures(int id, const char *json)
                        info.diagnostic ? info.diagnostic : "");
     const int backend = gr_backend();
     send_fmt("{\"id\":%d,\"ok\":true,\"root\":\"%s\",\"active\":%s,"
-             "\"replacements\":%s,\"dump\":%s,\"format\":%d,"
+             "\"shown\":%s,\"replacements\":%s,\"dump\":%s,\"format\":%d,"
              "\"backend\":\"%s\",\"replacement_backend_supported\":%s,"
              "\"replacement_count\":%llu,\"draw_queries\":%llu,"
              "\"matched_draws\":%llu,\"ready_draws\":%llu,"
@@ -10772,6 +10774,7 @@ static void handle_hd_textures(int id, const char *json)
              "\"auto_held_back\":%llu,\"auto_bytes\":%llu,\"auto_draws\":%llu,"
              "\"diagnostic\":\"%s\"}",
              id, root_json, info.active ? "true" : "false",
+             gpu_hd_textures_shown() ? "true" : "false",
              info.replacements ? "true" : "false", info.dump ? "true" : "false", info.format,
              backend == GR_BACKEND_OPENGL ? "opengl" :
                  backend == GR_BACKEND_VULKAN ? "vulkan" : "software",

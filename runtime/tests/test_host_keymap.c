@@ -35,6 +35,10 @@ int main(int argc, char **argv) {
           "either Shift+F5 quick loads");
     check(!host_keymap_match(HOST_KEYMAP_QUICK_LOAD, (int)SDLK_F5, 0),
           "plain F5 cannot load");
+    check(host_keymap_match(HOST_KEYMAP_HD_TEXTURES, (int)SDLK_F4, 0) &&
+          !host_keymap_match(HOST_KEYMAP_HD_TEXTURES, (int)SDLK_F4, KMOD_LSHIFT) &&
+          !host_keymap_match(HOST_KEYMAP_HD_TEXTURES, (int)SDLK_F4, mod_alt()),
+          "only plain F4 switches the HD textures, Alt+F4 closes");
     check(host_keymap_match(HOST_KEYMAP_OPEN_LAUNCHER, (int)SDLK_l, mod_ctrl()),
           "menu primary matches recomp-ui Ctrl+L default");
     check(host_keymap_match(HOST_KEYMAP_OPEN_LAUNCHER, (int)SDLK_F10, 0),

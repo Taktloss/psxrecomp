@@ -45,6 +45,12 @@ typedef struct GpuHdTextureDiag {
     uint64_t auto_queued, auto_enlarged, auto_ready, auto_held_back, auto_bytes, auto_draws;
 } GpuHdTextureDiag;
 void gpu_hd_textures_get_diag(GpuHdTextureDiag* out);
+/* Show the pictures (default) or the originals. Hidden, everything goes on
+ * in the background, so showing them again takes effect at once. The choice
+ * belongs to the running program: it outlives configure, reload and
+ * savestates. Any thread. */
+void gpu_hd_textures_set_shown(int shown);
+int gpu_hd_textures_shown(void);
 void gpu_hd_textures_note_applied(void);
 void gpu_hd_textures_note_gl_cache(int eviction);
 /* May this picture go to the GPU now? Files always; textures enlarged while

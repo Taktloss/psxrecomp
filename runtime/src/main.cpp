@@ -75,6 +75,7 @@ extern "C" uint32_t g_guest_last_store_addr, g_guest_last_store_val;
 #include "gpu_sw_renderer.h"
 #include "gpu_render.h"
 #include "gpu_gl_renderer.h"
+#include "gpu_hd_textures.h"
 #include "render_pass.h"
 /* Declarations only: STB_IMAGE_IMPLEMENTATION lives in psx_window_icon.cpp. */
 #define STBI_NO_STDIO
@@ -9194,6 +9195,21 @@ static bool drain_host_events() {
                 std::snprintf(msg, sizeof(msg), "Scanlines %s",
                               g_video_scanlines ? "on" : "off");
                 host_osd_push(msg, 1200);
+            }
+            else if (!key_repeat &&
+                     host_keymap_match_event(HOST_KEYMAP_HD_TEXTURES,
+                                             (int)key, (int)scancode,
+                                             (int)mod)) {
+                GpuHdTextureDiag hd{};
+                gpu_hd_textures_get_diag(&hd);
+                if (gr_backend() != GR_BACKEND_OPENGL)
+                    host_osd_push("HD textures need the OpenGL renderer", 2500);
+                else if (!hd.replacements && !hd.enlarge)
+                    host_osd_push("HD Textures is off - turn it on under Mods", 2500);
+                else {
+                    gpu_hd_textures_set_shown(!gpu_hd_textures_shown());
+                    host_osd_push(gpu_hd_textures_shown() ? "HD textures on" : "HD textures off", 1200);
+                }
             }
             /* Host volume: config.ini [KeyMap] VolumeUp/VolumeDown
              * (defaults: keypad +/-). 5% steps; shows right-side bar. */

@@ -632,6 +632,22 @@ static void enlarge_scene(const char* root) {
     check(!gpu_hd_textures_set_enlarge(3),"only 0, 2 and 4 are factors");
     check(gpu_hd_textures_set_enlarge(4),"enlarging switches on");
     check(enlarge_wait(0,200)>=4,"enlarged after quiet frames");
+    /* Hidden: the originals at once; shown again: the picture at once, with
+     * nothing made or uploaded anew. A reload keeps the choice. */
+    static uint8_t shown_pixels[sizeof(pixels)];memcpy(shown_pixels,pixels,sizeof(pixels));
+    GpuHdTextureDiag seen,again_seen;gpu_hd_textures_get_diag(&seen);
+    check(gpu_hd_textures_shown(),"pictures are shown at first");
+    gpu_hd_textures_set_shown(0);enlarge_draw(0);
+    check(!gpu_hd_textures_shown()&&!memcmp(pixels,enlarge_native[0],sizeof(pixels)),"hidden: the original at once");
+    gpu_hd_textures_set_shown(1);enlarge_draw(0);
+    check(!memcmp(pixels,shown_pixels,sizeof(pixels)),"shown again at once");
+    gpu_hd_textures_get_diag(&again_seen);
+    check(again_seen.gl_uploads==seen.gl_uploads&&again_seen.auto_enlarged==seen.auto_enlarged,"switching makes and uploads nothing");
+    gpu_hd_textures_set_shown(0);
+    check(gpu_hd_textures_reload(error,sizeof(error))&&!gpu_hd_textures_shown(),"a reload keeps them hidden");
+    check(enlarge_wait(0,20)<0,"still hidden after the reload");
+    gpu_hd_textures_set_shown(1);enlarge_draw(0);
+    check(memcmp(pixels,enlarge_native[0],sizeof(pixels)),"made ready while hidden");
     check(sample(17,17)[0]>240&&sample(17,17)[2]<10&&sample(45,35)[2]>240&&sample(45,35)[0]<10,
           "surfaces keep their colors");
     /* On the diagonal native texels are all red or all blue; the enlarged

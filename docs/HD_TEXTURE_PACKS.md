@@ -40,6 +40,14 @@ always wins over an enlarged texture.
 A title manifest that uses `psx.hd-textures` without an `enlarge` choice option
 never enlarges.
 
+## Compare with the originals
+
+**F4** switches between the HD textures and the originals while you play, and a
+short message says which are on. Loading and enlarging go on in the background,
+so the switch takes effect at once. It lasts until the game is closed and
+changes only your own picture. Another key: `HdTextures = <key>` under
+`[KeyMap]` in `config.ini`.
+
 ## Install a pack
 
 1. Open the launcher's **Mods** page and enable **HD Textures**.
@@ -124,7 +132,7 @@ for the exact supported filenames, hashing, alpha behavior, and limitations.
 Development builds expose the [TCP `hd_textures` command](TCP_COMMANDS.md).
 It reports the selected root, switches, backend support, pack size, and matched,
 ready, and applied draw counts. Optional integer fields `replacements: 0|1`,
-`dump: 0|1`, `enlarge: 0|2|4`, and `reload: 1` control an already configured pack during a test
+`dump: 0|1`, `enlarge: 0|2|4`, `shown: 0|1`, and `reload: 1` control an already configured pack during a test
 session. `pending_dump_sources` counts sources with capture usage awaiting
 publication; `dumped_textures` counts queued PNG jobs, which can precede files
 appearing. Exit the game to finish capture. Use `present_shot` to capture the composed OpenGL window; native VRAM

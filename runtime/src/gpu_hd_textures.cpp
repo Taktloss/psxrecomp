@@ -6,6 +6,7 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <cmath>
 #include <vector>
 #include <chrono>
@@ -266,6 +267,7 @@ std::shared_ptr<Composition> compose(const HdTextureDrawQuery& query,
     return result;
 }
 bool dumps_suppressed = false;
+std::atomic<bool> shown{true};   /* set by the main thread, read by the renderer's */
 void dump_query(const HdTextureDrawQuery& query, int semi) {
     if (!session->dump || session->dump_failed || dumps_suppressed) return;
     char error[256]{};
@@ -714,7 +716,7 @@ int acquire_enlarged(const HdTextureDrawQuery& query, GpuHdTextureImage* image, 
     } catch (const std::exception&) { return 0; }
 }
 }
-static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
+static int find_draw(uint16_t tp, uint16_t cx, uint16_t cy,
                                             const int limits[4], uint32_t window,
                                             int semi, GpuHdTextureImage* image, bool allow_gl_cache) {
     if (!image) return 0;
@@ -731,6 +733,15 @@ static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
     }
     return session->enlarged ? acquire_enlarged(query, image, allow_gl_cache) : 0;
 }
+static int acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy, const int limits[4], uint32_t window,
+                        int semi, GpuHdTextureImage* image, bool allow_gl_cache) {
+    const int found = find_draw(tp, cx, cy, limits, window, semi, image, allow_gl_cache);
+    if (!found || shown.load(std::memory_order_relaxed)) return found;
+    gpu_hd_textures_release_image(image);   /* found all the same: decoding and enlarging go on */
+    return 0;
+}
+extern "C" void gpu_hd_textures_set_shown(int on) { shown.store(on != 0, std::memory_order_relaxed); }
+extern "C" int gpu_hd_textures_shown(void) { return shown.load(std::memory_order_relaxed); }
 extern "C" int gpu_hd_textures_acquire_draw(uint16_t tp, uint16_t cx, uint16_t cy,
     const int limits[4], uint32_t window, int semi, GpuHdTextureImage* image) {
     return acquire_draw(tp, cx, cy, limits, window, semi, image, false);
