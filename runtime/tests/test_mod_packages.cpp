@@ -1644,6 +1644,18 @@ int main() {
               root / "feature-derived.toml", feature_derived, &error),
           "feature-style packages must reject derived-disc operations");
 
+    /* A version becomes a folder name when a package is installed. */
+    for (const char* version : {"1.0.0-a/../../../out", "1.0.0-a\\\\..\\\\out", "1.0.0-a b"}) {
+        ModPackage escaping;
+        write_text(root / "escape.toml", manifest("escape.mod", version));
+        check(!ModPackageManager::read_manifest(root / "escape.toml", escaping, &error),
+              "a version with characters outside SemVer must be rejected");
+    }
+    {
+        ModPackage named;
+        write_text(root / "named.toml", manifest("named.mod", "1.0.0-beta.2+build-7"));
+        check(ModPackageManager::read_manifest(root / "named.toml", named, &error), error.c_str());
+    }
     ModPackage invalid;
     write_text(root / "bad.toml",
                "format_version=1\nid=\"../bad\"\nversion=\"1.0.0\"\nname=\"Bad\"\n"

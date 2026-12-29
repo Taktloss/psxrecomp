@@ -219,6 +219,10 @@ SemVer parse_semver(const std::string& text) {
     const size_t dash = core.find('-');
     if (dash != std::string::npos) {
         out.suffix = core.substr(dash + 1);
+        /* The version names a folder: nothing but SemVer's own characters. */
+        if (!std::all_of(out.suffix.begin(), out.suffix.end(), [](unsigned char c) {
+                return std::isalnum(c) || c == '.' || c == '-' || c == '+'; }))
+            return out;
         core.resize(dash);
     }
     std::array<int64_t*, 3> parts = {&out.major, &out.minor, &out.patch};
