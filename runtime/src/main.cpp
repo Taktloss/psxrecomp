@@ -22435,96 +22435,9 @@ soft_return_lobby:
             rui_title.c_str(), &ls, &gi, assets_dir_str.c_str(),
             rui_initial_disc.c_str(), rui_out_disc, sizeof(rui_out_disc));
 
-        if (rui_rc == 1) {
-            /* User closed the launcher — leave the lobby and exit. */
-            if (g_lnch_netplay_callbacks.leave)
-                (void)g_lnch_netplay_callbacks.leave(g_lnch_netplay_callbacks.ctx);
-            else
-                (void)psx_lobby_leave();
-            psx_lobby_disconnect();
-            SDL_Quit();
-            return 0;
-        }
-#if defined(PSX_HAS_CODEGEN_SETUP_HOST)
-        if (rui_rc == RECOMP_LAUNCHER_RESULT_RELAUNCH) {
-            const char* disc_for_relaunch =
-                rui_out_disc[0] ? rui_out_disc
-                                : (rui_initial_disc.empty()
-                                       ? ""
-                                       : rui_initial_disc.c_str());
-            std::fprintf(stdout,
-                         "psxrecomp: relaunch after generate/rebuild\n");
-            psx_game_codegen_relaunch_or_exit(disc_for_relaunch);
-            SDL_Quit();
-            return 1;
-        }
-#endif
-
-        if (rui_rc == 0) {
-            /* The rematch launcher can rebind keys just like the first-boot
-             * one; the first-boot path re-reads keybinds.ini after the
-             * launcher returns, and so must this one. */
-            psx_keybinds_init(argv[0]);
-            host_volume_set(ls.volume);
-            if (rui_out_disc[0]) {
-                resolved_disc = normalize_disc_path_for_launch(rui_out_disc);
-                disc_path_str = resolved_disc.string();
-            }
-            if (ls.netplay_launch.enabled) {
-                {
-                    const PsxLobbyMatchCaps* caps = psx_lobby_match_caps();
-                    if (caps && caps->valid) {
-                        multitap_analog = caps->multitap_analog != 0;
-                        g_lnch_multitap_analog = multitap_analog ? 1 : 0;
-                        sio_set_multitap_analog(multitap_analog ? 1 : 0);
-                    } else {
-                        multitap_analog = ls.multitap_analog != 0;
-                        g_lnch_multitap_analog = multitap_analog ? 1 : 0;
-                        sio_set_multitap_analog(multitap_analog ? 1 : 0);
-                    }
-                }
-                net_cfg = {};
-                net_cfg.enabled = 1;
-                net_cfg.local_slot = ls.netplay_launch.local_slot;
-                net_cfg.input_player = ls.netplay_launch.input_player;
-                net_cfg.session_id = ls.netplay_launch.session_id;
-                net_cfg.input_delay = ls.netplay_launch.input_delay;
-                net_cfg.input_prediction = ls.netplay_launch.input_prediction;
-                net_cfg.force_input_relay = ls.netplay_launch.force_input_relay ? 1 : 0;
-#if defined(RECOMP_LAUNCHER_HAS_HOST_RELAY)
-                net_cfg.transport_host = ls.netplay_launch.transport_host ? 1 : 0;
-                net_cfg.transport_ice_hub = ae_np_launch_is_ice_hub(ls.netplay_launch);
-#endif
-                net_cfg.force_turn = ls.netplay_launch.force_turn ? 1 : 0;
-                net_cfg.rollback = ls.netplay_launch.rollback ? 1 : 0;
-                /* Same fold as the first-boot path: rematch must not lose
-                 * the seat rules the lobby settled. */
-                net_cfg.spectator = ls.netplay_launch.is_spectator ? 1 : 0;
-                net_cfg.spectator_wire_slot = ls.netplay_launch.spectator_wire_slot;
-                net_cfg.guest_memcard = ls.netplay_launch.guest_memcard ? 1 : 0;
-                net_cfg.host_spectates = ls.netplay_launch.host_spectates ? 1 : 0;
-                net_cfg.port_map_valid = ls.netplay_launch.slot_port_valid ? 1 : 0;
-                for (int i = 0; i < 9; ++i)
-                    net_cfg.port_of_slot[i] =
-                        (net_cfg.port_map_valid && i <= RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS)
-                            ? ls.netplay_launch.slot_port[i] : -1;
-                net_cfg.player_count = ls.netplay_launch.player_count;
-                net_cfg.slot_count = ae_np_session_slot_count(
-                    ls.netplay_launch.player_count, ls.netplay_launch.max_slots,
-                    ls.netplay_launch.local_slot, game_players,
-                    PSX_MAX_PLAYERS + (net_cfg.host_spectates ? 1 : 0));
-                if (net_cfg.player_count <= 0)
-                    net_cfg.player_count = net_cfg.slot_count;
-                net_cfg.occupied_mask = ls.netplay_launch.occupied_mask;
-                std::snprintf(net_cfg.bind_hostport, sizeof(net_cfg.bind_hostport), "%s",
-                              ls.netplay_launch.bind_hostport);
-                std::snprintf(net_cfg.peer_hostport, sizeof(net_cfg.peer_hostport), "%s",
-                              ls.netplay_launch.peer_hostport);
-                g_netplay_from_lobby = 1;
-            } else {
-                net_cfg = {};
-                g_netplay_from_lobby = 0;
-            }
+        /* What the player set in this launcher goes to settings.toml whether
+         * they start another session or quit, as on the first-boot path. */
+        const auto persist_launcher_choices = [&]() {
             /* Same player_src → player_device writeback as the first launcher
              * exit path, so rematch honors (or keeps) the card selections. */
             {
@@ -22625,6 +22538,10 @@ soft_return_lobby:
                         us.memcard2_path = memcard2_path; us.has_memcard2_path = true;
                     }
                 }
+                if (rui_out_disc[0]) {
+                    us.disc_path = normalize_disc_path_for_launch(rui_out_disc);
+                    us.has_disc_path = true;
+                }
                 us.renderer = ls.renderer;
                 us.has_renderer = true;
 #if defined(RECOMP_LAUNCHER_HAS_RENDER_PIPELINE)
@@ -22686,6 +22603,100 @@ soft_return_lobby:
                 }
                 (void)PSXRecompV4::save_user_settings(settings_path, us);
             }
+        };
+
+        if (rui_rc == 1) {
+            /* User closed the launcher — leave the lobby and exit. */
+            persist_launcher_choices();
+            if (g_lnch_netplay_callbacks.leave)
+                (void)g_lnch_netplay_callbacks.leave(g_lnch_netplay_callbacks.ctx);
+            else
+                (void)psx_lobby_leave();
+            psx_lobby_disconnect();
+            SDL_Quit();
+            return 0;
+        }
+#if defined(PSX_HAS_CODEGEN_SETUP_HOST)
+        if (rui_rc == RECOMP_LAUNCHER_RESULT_RELAUNCH) {
+            const char* disc_for_relaunch =
+                rui_out_disc[0] ? rui_out_disc
+                                : (rui_initial_disc.empty()
+                                       ? ""
+                                       : rui_initial_disc.c_str());
+            std::fprintf(stdout,
+                         "psxrecomp: relaunch after generate/rebuild\n");
+            psx_game_codegen_relaunch_or_exit(disc_for_relaunch);
+            SDL_Quit();
+            return 1;
+        }
+#endif
+
+        if (rui_rc == 0) {
+            /* The rematch launcher can rebind keys just like the first-boot
+             * one; the first-boot path re-reads keybinds.ini after the
+             * launcher returns, and so must this one. */
+            psx_keybinds_init(argv[0]);
+            host_volume_set(ls.volume);
+            if (rui_out_disc[0]) {
+                resolved_disc = normalize_disc_path_for_launch(rui_out_disc);
+                disc_path_str = resolved_disc.string();
+            }
+            if (ls.netplay_launch.enabled) {
+                {
+                    const PsxLobbyMatchCaps* caps = psx_lobby_match_caps();
+                    if (caps && caps->valid) {
+                        multitap_analog = caps->multitap_analog != 0;
+                        g_lnch_multitap_analog = multitap_analog ? 1 : 0;
+                        sio_set_multitap_analog(multitap_analog ? 1 : 0);
+                    } else {
+                        multitap_analog = ls.multitap_analog != 0;
+                        g_lnch_multitap_analog = multitap_analog ? 1 : 0;
+                        sio_set_multitap_analog(multitap_analog ? 1 : 0);
+                    }
+                }
+                net_cfg = {};
+                net_cfg.enabled = 1;
+                net_cfg.local_slot = ls.netplay_launch.local_slot;
+                net_cfg.input_player = ls.netplay_launch.input_player;
+                net_cfg.session_id = ls.netplay_launch.session_id;
+                net_cfg.input_delay = ls.netplay_launch.input_delay;
+                net_cfg.input_prediction = ls.netplay_launch.input_prediction;
+                net_cfg.force_input_relay = ls.netplay_launch.force_input_relay ? 1 : 0;
+#if defined(RECOMP_LAUNCHER_HAS_HOST_RELAY)
+                net_cfg.transport_host = ls.netplay_launch.transport_host ? 1 : 0;
+                net_cfg.transport_ice_hub = ae_np_launch_is_ice_hub(ls.netplay_launch);
+#endif
+                net_cfg.force_turn = ls.netplay_launch.force_turn ? 1 : 0;
+                net_cfg.rollback = ls.netplay_launch.rollback ? 1 : 0;
+                /* Same fold as the first-boot path: rematch must not lose
+                 * the seat rules the lobby settled. */
+                net_cfg.spectator = ls.netplay_launch.is_spectator ? 1 : 0;
+                net_cfg.spectator_wire_slot = ls.netplay_launch.spectator_wire_slot;
+                net_cfg.guest_memcard = ls.netplay_launch.guest_memcard ? 1 : 0;
+                net_cfg.host_spectates = ls.netplay_launch.host_spectates ? 1 : 0;
+                net_cfg.port_map_valid = ls.netplay_launch.slot_port_valid ? 1 : 0;
+                for (int i = 0; i < 9; ++i)
+                    net_cfg.port_of_slot[i] =
+                        (net_cfg.port_map_valid && i <= RECOMP_LAUNCHER_NETPLAY_MAX_MEMBERS)
+                            ? ls.netplay_launch.slot_port[i] : -1;
+                net_cfg.player_count = ls.netplay_launch.player_count;
+                net_cfg.slot_count = ae_np_session_slot_count(
+                    ls.netplay_launch.player_count, ls.netplay_launch.max_slots,
+                    ls.netplay_launch.local_slot, game_players,
+                    PSX_MAX_PLAYERS + (net_cfg.host_spectates ? 1 : 0));
+                if (net_cfg.player_count <= 0)
+                    net_cfg.player_count = net_cfg.slot_count;
+                net_cfg.occupied_mask = ls.netplay_launch.occupied_mask;
+                std::snprintf(net_cfg.bind_hostport, sizeof(net_cfg.bind_hostport), "%s",
+                              ls.netplay_launch.bind_hostport);
+                std::snprintf(net_cfg.peer_hostport, sizeof(net_cfg.peer_hostport), "%s",
+                              ls.netplay_launch.peer_hostport);
+                g_netplay_from_lobby = 1;
+            } else {
+                net_cfg = {};
+                g_netplay_from_lobby = 0;
+            }
+            persist_launcher_choices();
             g_video_renderer = ls.renderer;
             /* The internal resolution, screen model, scanlines, filtering,
              * high-quality SPU and rewind are the host enhancement mods': the
