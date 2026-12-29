@@ -32,6 +32,8 @@ typedef struct PSXOpenXRStats {
     uint64_t surface_uploads, surface_failures;
 } PSXOpenXRStats;
 int psx_openxr_enable(int enabled);
+/* Cinema quad as two eye-specific, world-locked quads (the copy callback renders each eye). */
+void psx_openxr_quad_stereo(int on);
 int psx_openxr_begin(int width,int height,double units);
 int psx_openxr_view(uint32_t eye,PSXModRenderView *out);
 /* copy callback: blit this pair's eye to runtime GL texture. */

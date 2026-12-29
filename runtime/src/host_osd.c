@@ -420,7 +420,13 @@ int host_volume_adjust(int delta) {
     return s_volume;
 }
 
+#if defined(__ANDROID__)
+extern int psx_android_menu_is_open(void);
+#endif
 int host_osd_needs_present(void) {
+#if defined(__ANDROID__)
+    if (psx_android_menu_is_open()) return 1;
+#endif
     if (psx_rewind_needs_present()) return 1;
     if (psx_savestate_menu_needs_present()) return 1;
 #if !HOST_OSD_VISUAL

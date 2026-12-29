@@ -102,6 +102,7 @@
 #include "psx_openxr.h"
 #include "openxr_color.h"
 #include "present_thread.h"
+#include "stereo_depth.h"
 #include "host_deadline.h"
 
 #include "psx_sdl.h"
@@ -1624,6 +1625,8 @@ static void pres_record(int path, int dx, int dy, int w, int h,
         local_pair_present_shared(&lx, &ly, &lw, &lh);
     s_native_surface_pending=s_native_surface_enabled &&
         (path==GL_PRES_VRAM || path==GL_PRES_WIDE || path==GL_PRES_CPU || path==GL_PRES_BLANK);
+    if (path==GL_PRES_VRAM || path==GL_PRES_WIDE || path==GL_PRES_CPU || path==GL_PRES_BLANK)
+        stereo_depth_frame_end(w, h);   /* geometry seen since the last shown frame */
     s_native_surface_rect[0]=lx;s_native_surface_rect[1]=ly;
     s_native_surface_rect[2]=lw;s_native_surface_rect[3]=lh;
     /* The ring metadata stays always-on, but pixel probing must not: each
@@ -2289,14 +2292,11 @@ static const char *TEX_FS =
     "uniform int u_aniso;     /* [video] anisotropic_filtering, 1..16 */\n"
     "uniform float u_shift;\n"
     "int vram_at(int x, int y){\n"
-    "  ivec2 p = ivec2(x & 1023, y & 511);\n"
-    "  if (any(greaterThanEqual(p, textureSize(u_vram, 0)))) return 0;\n"
-    "  return int(texelFetch(u_vram, p, 0).r);\n"
+    "  /* the raw mirror is always 1024x512, so the masked coordinate is in range: no textureSize check */\n"
+    "  return int(texelFetch(u_vram, ivec2(x & 1023, y & 511), 0).r);\n"
     "}\n"
     "int palette_at(int x, int y){\n"
-    "  ivec2 p = ivec2(x & 1023, y & 511);\n"
-    "  if (any(greaterThanEqual(p, textureSize(u_palette, 0)))) return 0;\n"
-    "  return int(texelFetch(u_palette, p, 0).r);\n"
+    "  return int(texelFetch(u_palette, ivec2(x & 1023, y & 511), 0).r);\n"
     "}\n"
     "int fetch_texel(int u, int v){\n"
     "  u &= 255; v &= 255;\n"
@@ -2470,13 +2470,27 @@ static const char *TEX_FS =
     "  return mix(xbr_c(E), xbr_c(px), a);\n"
     "}\n"
     "void main(){\n"
+    "#ifdef PSX_LITE\n"
+    "  { /* measurement variant (PSX_GL_LITE=1): nearest texel, modulation, mask bit only */\n"
+    "    int raw = fetch_texel(int(floor(v_uv.x)), int(floor(v_uv.y)));\n"
+    "    if (raw == 0) discard;\n"
+    "    vec3 c = col5(raw);\n"
+    "    if (v_raw == 0) c = clamp(c * v_col.rgb * 2.0, 0.0, 1.0);\n"
+    "    frag = vec4(c, (((raw >> 15) & 1) == 1 || u_maskset == 1) ? 1.0 : 0.0);\n"
+    "    blend_factor = vec4(0.0);\n"
+    "    return; }\n"
+    "#endif\n"
     "  int stp; vec3 rgb;\n"
     "  int fmode = v_filter & 15;\n"
     "  /* v_persp is 0 for every prim unless [video] perspective_texturing is on\n"
     "   * AND this prim's packet carried full GTE projection provenance, so the\n"
     "   * default is the PS1's affine (noperspective) mapping. */\n"
     "  vec2 uv = (v_persp != 0) ? v_uv_p : v_uv;\n"
-    "  vec2 dx=dFdx(uv), dy=dFdy(uv);\n"
+    "  /* Derivatives only where a filter reads them. The condition is flat (per primitive), so all four\n"
+    "   * pixels of a quad take the same branch and the derivatives stay defined. The plain nearest path\n"
+    "   * (the common one) skips them. */\n"
+    "  vec2 dx = vec2(0.0), dy = vec2(0.0);\n"
+    "  if (fmode != 0 || v_hd_mode != 0 || (v_filter & 16) != 0) { dx = dFdx(uv); dy = dFdy(uv); }\n"
     "  vec2 uv0=uv, dx0=dx, dy0=dy;   /* the PS1 sample point (texture_lod) */\n"
     "  if (v_hd_mode == 5) {\n"
     "    /* Indexed replacement: red = CLUT index (alpha 0 = transparent),\n"
@@ -2874,6 +2888,14 @@ static void hr_begin(int clip_to_draw_area) {
         glScissor(ax1 * s_hr_scale, ay1 * s_hr_scale,
                   sw * s_hr_scale, sh * s_hr_scale);
     }
+}
+/* Tile-based GPUs (Adreno): every switch of the render target ends the render pass and stores/reloads the whole
+ * high-resolution surface. The batches used to unbind it (back to the window) after EVERY batch, ~90 switches per frame.
+ * PSX_GL_KEEP_FBO=1 leaves it bound; whoever needs the window binds it explicitly (present, swap, OSD). */
+static int s_hr_keep = -1;
+static int hr_keep(void) {
+    if (s_hr_keep < 0) { const char *e = getenv("PSX_GL_KEEP_FBO"); s_hr_keep = (e && *e == '1') ? 1 : 0; }
+    return s_hr_keep;
 }
 static void hr_end(void) {
     glDisable(GL_BLEND);
@@ -5162,8 +5184,20 @@ static void seam_sz(const float B[3][3], float z[3]) {
     for (int k = 0; k < 3; k++) z[k] = o[k];
 }
 
+/* Diorama stereo depth: note every drawn primitive in draw order (stereo_depth.c). */
+static void sd_note_tri(const int *xs, const int *ys) {
+    if (!stereo_depth_enabled()) return;
+    float x[3], y[3];
+    for (int i = 0; i < 3; i++) {
+        x[i] = s_pc_valid ? s_pc_x[i] : (float)xs[i];
+        y[i] = s_pc_valid ? s_pc_y[i] : (float)ys[i];
+    }
+    if (pgxp_tri_is_3d()) stereo_depth_gpu_tri(x, y, s_pz, s_off_x, s_off_y);
+    else stereo_depth_gpu_tri(x, y, NULL, s_off_x, s_off_y);
+}
 static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
                          const uint16_t *cs, int n, int semi) {
+    if (n == 3 && mode == GL_TRIANGLES) sd_note_tri(xs, ys);
     flush_tex_batch();   /* flat prim: drain textured draws first (order + program) */
     flush_cpu_upload();  /* also drains flat batch if an upload was pending */
     mark_prim_dirty(xs, ys, n, 0 /* flat */);
@@ -5477,6 +5511,7 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
                                   const float *col, uint16_t texpage,
                                   uint16_t clut_x, uint16_t clut_y, int rawtex,
                                   int semi, const int *lim) {
+    sd_note_tri(xs, ys);
     /* PS1 dithering: texture-modulated polygons only (never raw texels or
      * rectangles), while E1 bit 9 is set. */
     const int dither_tex = s_dither_mode && s_dither_bit && !rawtex && !s_prim_rect;
@@ -5690,6 +5725,7 @@ static void wide_flat_rect_direct(int wx, int y, int ww, int h, uint16_t c, int 
 }
 
 static void gpu_flat_rect(int x,int y,int w,int h,uint16_t c,int semi) {
+    stereo_depth_gpu_rect(x, y, w, h, s_off_x, s_off_y);
     if (w <= 0 || h <= 0) return;
     /* Full-screen 2D overlay (pause gray-filter / load fade): a flat rect
      * spanning the whole 4:3 framebuffer must cover the whole wide surface too,
@@ -5740,6 +5776,7 @@ static void gpu_flat_rect(int x,int y,int w,int h,uint16_t c,int semi) {
 static void gpu_textured_rect(int x,int y,int w,int h,
                               int u0,int v0,int u1,int v1,
                               uint16_t clut_x,uint16_t clut_y,uint16_t tp,int semi) {
+    stereo_depth_gpu_rect(x, y, w, h, s_off_x, s_off_y);
     if (w <= 0 || h <= 0) return;
     float mr=s_mod_r/255.0f, mg=s_mod_g/255.0f, mb=s_mod_b/255.0f;
     float col[9]={mr,mg,mb, mr,mg,mb, mr,mg,mb};
@@ -7185,6 +7222,17 @@ int gl_renderer_init_context(SDL_Window *win) {
     const char *gpu = (const char *)glGetString(0x1F01 /* GL_RENDERER */);
     fprintf(stdout, "psxrecomp: OpenGL context created (%s; %s)\n", ver ? ver : "?",
             gpu ? gpu : "?");
+#if defined(PSX_GLES)
+    {
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        fprintf(stdout, "psxrecomp: GLES dual-source blend (EXT_blend_func_extended): %s; color_buffer_float: %s; BGRA8888: %s\n",
+                (ext && strstr(ext, "GL_EXT_blend_func_extended")) ? "yes" : "NO",
+                (ext && strstr(ext, "GL_EXT_color_buffer_float")) ? "yes" : "no",
+                (ext && strstr(ext, "GL_EXT_texture_format_BGRA8888")) ? "yes" : "no");
+        fprintf(stdout, "psxrecomp: GLES noperspective interpolation (GL_NV_shader_noperspective_interpolation): %s\n",
+                (ext && strstr(ext, "GL_NV_shader_noperspective_interpolation")) ? "yes" : "NO");
+    }
+#endif
     {
         const char *vendor = (const char *)glGetString(0x1F00 /* GL_VENDOR */);
         s_vendor_nvidia = (vendor && strstr(vendor, "NVIDIA")) ? 1 : 0;
@@ -10088,12 +10136,127 @@ int psx_mod_openxr_end(int rendered) {
     return psx_openxr_end(fresh, openxr_copy_eye);
 }
 
+/* ---- Diorama stereo: one finished frame -> two eye images (depth-shifted) ----
+ * The depth grid comes from the GTE projections of the frame (stereo_depth.c).
+ * Per eye the picture is sampled shifted by (1/z - 1/z_conv) * separation. Pixels
+ * without geometry (HUD, backdrop) stay on the screen plane. */
+static const char *XR_WARP_FS =
+    "#version 330\n"
+    "in vec2 v_uv; uniform sampler2D u_tex; uniform sampler2D u_depth;\n"
+    "uniform float u_eye; uniform float u_sep; uniform float u_conv; uniform float u_dmax; uniform vec2 u_dscale;\n"
+    "uniform int u_linear; out vec4 frag;\n"
+    "float tz(float x, float y){ return texture(u_depth, vec2(x * u_dscale.x, (1.0 - y) * u_dscale.y)).r * (255.0 / 127.0); }\n"
+    "void main(){\n"
+    "  /* Search along the possible shift for the source pixel that lands HERE in this eye; the nearest wins.\n"
+    "   * A source pixel xs lands at xs - eye*D(xs). Sharp text/edges keep their shape this way. */\n"
+    "  const int N = 14;\n"
+    "  float stp = 2.0 * u_dmax / float(N - 1);\n"
+    "  float tol = stp * 0.75 + 1e-5;\n"
+    "  float best = -1.0; float bx = v_uv.x;\n"
+    "  for (int i = 0; i < N; i++) {\n"
+    "    float xs = v_uv.x - u_dmax + float(i) * stp;\n"
+    "    float t = tz(xs, v_uv.y);\n"
+    "    float D = t > 0.0 ? (t - u_conv) * u_sep : 0.0;\n"
+    "    float xf = xs - u_eye * D;\n"
+    "    if (abs(xf - v_uv.x) <= tol && t >= best) { best = t; bx = xs; }\n"
+    "  }\n"
+    "  vec4 c = texture(u_tex, vec2(clamp(bx, 0.0, 1.0), v_uv.y));\n"
+    "  if (u_linear != 0) c.rgb = mix(c.rgb/12.92, pow((c.rgb+0.055)/1.055, vec3(2.4)), greaterThan(c.rgb, vec3(0.04045)));\n"
+    "  frag = vec4(c.rgb, 1.0); }\n";
+static GLuint s_xr_warp_prog = 0, s_xr_depth_tex = 0;
+static uint64_t s_xr_depth_gen = 0;
+static int s_xr_stereo_cinema = 1;
+static float s_xr_sep = 0.032f, s_xr_conv = 0.45f;
+static int s_xr_depth_age = 1;   /* the shown picture was drawn one interval before the newest depth */
+static void openxr_stereo_env(void) {
+    static int done = 0;
+    if (done) return; done = 1;
+    const char *e;
+    if ((e = getenv("PSX_XR_STEREO")) && *e == '0') s_xr_stereo_cinema = 0;
+    if ((e = getenv("PSX_XR_SEP"))) s_xr_sep = (float)atof(e);
+    if ((e = getenv("PSX_XR_CONV"))) s_xr_conv = (float)atof(e);
+    if ((e = getenv("PSX_XR_DEPTH_AGE"))) s_xr_depth_age = atoi(e) ? 1 : 0;
+    { float step = 0.30f; if ((e = getenv("PSX_XR_MENU_STEP"))) step = (float)atof(e); stereo_depth_set_menu(s_xr_conv, step); }
+    if ((e = getenv("PSX_XR_SPRITE_BOOST"))) stereo_depth_set_sprite_boost((float)atof(e));
+}
+/* Upload the newest depth grid. Returns the picture size it covers, 0 if none. */
+static int openxr_depth_upload(int *pic_w, int *pic_h) {
+    uint64_t gen = 0;
+    const uint8_t *m = stereo_depth_get(s_xr_depth_age, pic_w, pic_h, &gen);
+    if (!m) return 0;
+    GLint binding, active, unpack;
+    glGetIntegerv(0x84E0, &active); p_glActiveTexture(PSXGL_TEXTURE0 + 1);
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding); glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack);
+    if (!s_xr_depth_tex) {
+        glGenTextures(1, &s_xr_depth_tex);
+        glBindTexture(GL_TEXTURE_2D, s_xr_depth_tex);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
+        glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
+        glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+        glTexImage2D(GL_TEXTURE_2D, 0, 0x8229 /* GL_R8 */, STEREO_DEPTH_W, STEREO_DEPTH_H, 0, 0x1903 /* GL_RED */,
+                     GL_UNSIGNED_BYTE, m);
+        s_xr_depth_gen = gen;
+    } else {
+        glBindTexture(GL_TEXTURE_2D, s_xr_depth_tex);
+        if (gen != s_xr_depth_gen) {
+            glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, STEREO_DEPTH_W, STEREO_DEPTH_H, 0x1903, GL_UNSIGNED_BYTE, m);
+            s_xr_depth_gen = gen;
+        }
+    }
+    glPixelStorei(GL_UNPACK_ALIGNMENT, unpack);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)binding); p_glActiveTexture((GLenum)active);
+    return 1;
+}
+static int openxr_warp_draw(GLuint source, int w, int h, float eye, int pic_w, int pic_h) {
+    if (!s_xr_warp_prog) s_xr_warp_prog = build_program(PRESENT_VS, XR_WARP_FS);
+    if (!s_xr_warp_prog || !s_present_vao || !s_xr_depth_tex) return 0;
+    GLint program, vao, viewport[4], active, binding, min_filter, mag_filter;
+    GLboolean mask[4];
+    const GLenum caps[] = {GL_BLEND, GL_DEPTH_TEST, GL_STENCIL_TEST, GL_CULL_FACE};
+    GLboolean enabled[4];
+    glGetIntegerv(0x8B8D, &program); glGetIntegerv(0x85B5, &vao);
+    glGetIntegerv(GL_VIEWPORT, viewport); glGetIntegerv(0x84E0, &active);
+    glGetBooleanv(GL_COLOR_WRITEMASK, mask);
+    p_glActiveTexture(PSXGL_TEXTURE0); glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding);
+    glBindTexture(GL_TEXTURE_2D, source);
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, &min_filter);
+    glGetTexParameteriv(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, &mag_filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_LINEAR);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_LINEAR);
+    p_glActiveTexture(PSXGL_TEXTURE0 + 1); glBindTexture(GL_TEXTURE_2D, s_xr_depth_tex);
+    for (int i = 0; i < 4; i++) { enabled[i] = glIsEnabled(caps[i]); glDisable(caps[i]); }
+    glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE); glViewport(0, 0, w, h);
+    p_glUseProgram(s_xr_warp_prog);
+    p_glUniform1i(p_glGetUniformLocation(s_xr_warp_prog, "u_tex"), 0);
+    p_glUniform1i(p_glGetUniformLocation(s_xr_warp_prog, "u_depth"), 1);
+    p_glUniform1i(p_glGetUniformLocation(s_xr_warp_prog, "u_linear"), 0);  /* sRGB write is off in this copy: raw bytes, like the blit path */
+    p_glUniform1f(p_glGetUniformLocation(s_xr_warp_prog, "u_eye"), eye);
+    p_glUniform1f(p_glGetUniformLocation(s_xr_warp_prog, "u_sep"), s_xr_sep);
+    p_glUniform1f(p_glGetUniformLocation(s_xr_warp_prog, "u_conv"), s_xr_conv);
+    p_glUniform2f(p_glGetUniformLocation(s_xr_warp_prog, "u_dscale"), (float)pic_w / 512.0f, (float)pic_h / 256.0f);
+    { float tmax = stereo_depth_tmax(s_xr_depth_age); float hi = tmax - s_xr_conv; if (hi < s_xr_conv) hi = s_xr_conv;
+      p_glUniform1f(p_glGetUniformLocation(s_xr_warp_prog, "u_dmax"), hi * s_xr_sep); }
+    p_glUniform4f(p_glGetUniformLocation(s_xr_warp_prog, "u_uv_rect"), 0, 1, 1, 0);
+    p_glBindVertexArray(s_present_vao); glDrawArrays(GL_TRIANGLES, 0, 3);
+    p_glBindVertexArray((GLuint)vao); p_glUseProgram((GLuint)program);
+    glViewport(viewport[0], viewport[1], viewport[2], viewport[3]);
+    glColorMask(mask[0], mask[1], mask[2], mask[3]);
+    for (int i = 0; i < 4; i++) if (enabled[i]) glEnable(caps[i]);
+    p_glActiveTexture(PSXGL_TEXTURE0 + 1); glBindTexture(GL_TEXTURE_2D, 0);
+    p_glActiveTexture(PSXGL_TEXTURE0);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, min_filter);
+    glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, mag_filter);
+    glBindTexture(GL_TEXTURE_2D, (GLuint)binding); p_glActiveTexture((GLenum)active);
+    return 1;
+}
 static int openxr_copy_native(uint32_t eye,uint32_t texture,int w,int h) {
     GLint read_fbo,draw_fbo,read_buffer;GLuint target=0;
     GLboolean scissor=glIsEnabled(GL_SCISSOR_TEST);
     GLboolean srgb=glIsEnabled(0x8DB9);
     PSXOpenXRStats xr;psx_openxr_stats(&xr);
-    (void)eye;
     glGetIntegerv(0x8CAA,&read_fbo);glGetIntegerv(0x8CA6,&draw_fbo);
     glGetIntegerv(GL_READ_BUFFER,&read_buffer);
     p_glGenFramebuffers(1,&target);p_glBindFramebuffer(PSXGL_DRAW_FRAMEBUFFER,target);
@@ -10106,6 +10269,22 @@ static int openxr_copy_native(uint32_t eye,uint32_t texture,int w,int h) {
         /* Default framebuffer is already upright: unlike native VRAM/eye
          * textures, its bottom GL row is the displayed bottom row. */
         (void)pass_gl_errors();
+        openxr_stereo_env();
+        int dpw = 0, dph = 0;
+        if (s_xr_stereo_cinema && stereo_depth_enabled() && openxr_depth_upload(&dpw, &dph)) {
+            /* Diorama stereo: copy the shown picture once (eye 0), warp it for each eye. */
+            GLint active,binding;glGetIntegerv(0x84E0,&active);
+            p_glActiveTexture(PSXGL_TEXTURE0);glGetIntegerv(GL_TEXTURE_BINDING_2D,&binding);
+            if(!s_xr_native_tex) glGenTextures(1,&s_xr_native_tex);
+            glBindTexture(GL_TEXTURE_2D,s_xr_native_tex);
+            if (eye == 0) {
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_S,GL_CLAMP_TO_EDGE);
+                glTexParameteri(GL_TEXTURE_2D,GL_TEXTURE_WRAP_T,GL_CLAMP_TO_EDGE);
+                glCopyTexImage2D(GL_TEXTURE_2D,0,GL_RGBA8,r[0],r[1],r[2],r[3],0);
+            }
+            glBindTexture(GL_TEXTURE_2D,(GLuint)binding);p_glActiveTexture((GLenum)active);
+            ok = openxr_warp_draw(s_xr_native_tex, w, h, eye ? 1.0f : -1.0f, dpw, dph);
+        } else
         if (xr.swapchain_format == PSX_XR_SRGB8_ALPHA8)
             p_glBlitFramebuffer(r[0],r[1],r[0]+r[2],r[1]+r[3],0,0,w,h,GL_COLOR_BUFFER_BIT,GL_LINEAR);
         else {
@@ -10128,8 +10307,34 @@ static int openxr_copy_native(uint32_t eye,uint32_t texture,int w,int h) {
     if(srgb)glEnable(0x8DB9);
     p_glDeleteFramebuffers(1,&target);return ok;
 }
+#if defined(__ANDROID__)
+extern void psx_android_xr_pump_input(void);
+#endif
 static void openxr_present_native(void) {
     int ww=0,wh=0,*r=s_native_surface_rect;
+#if defined(__ANDROID__)
+    psx_android_xr_pump_input();
+    /* Android standalone headset: show the game as a cinema screen. */
+    {
+        static int s_android_xr_boot = 0;
+        if (!s_android_xr_boot) {
+            s_android_xr_boot = 1;
+            (void)psx_openxr_enable(1);
+            stereo_depth_set_enabled(1);
+            s_native_surface_enabled = 1; s_native_surface_pending = 0;
+            s_native_surface_distance = 2.0; s_native_surface_width = 2.4; s_native_surface_units = 1000.0;
+        }
+        static unsigned s_xr_log_n = 0;
+        if ((s_xr_log_n++ % 200u) == 0) {
+            PSXOpenXRStats st; psx_openxr_stats(&st);
+            fprintf(stdout, "psxrecomp: xr compiled=%u enabled=%u init=%u running=%u state=%u stage=%s result=%d fails=%llu last=%s(%d) submitted=%llu native=%llu fmt=%lld runtime=%s\n",
+                    st.compiled, st.enabled, st.initialized, st.running, st.state, st.stage ? st.stage : "-",
+                    (int)st.result, (unsigned long long)st.failures, st.last_failure ? st.last_failure : "-",
+                    (int)st.last_failure_result, (unsigned long long)st.submitted,
+                    (unsigned long long)st.native_submitted, (long long)st.swapchain_format, st.runtime);
+        }
+    }
+#endif
     if(!s_native_surface_enabled || !s_native_surface_pending || s_pass_active)return;
     s_native_surface_pending=0;
     SDL_GL_GetDrawableSize(s_win,&ww,&wh);
@@ -10145,6 +10350,7 @@ static void openxr_present_native(void) {
         (void)psx_openxr_end(0,NULL);return;
     }
     psx_openxr_native_metadata(s_frame_count);
+    psx_openxr_quad_stereo(stereo_depth_enabled() && s_xr_stereo_cinema);
     (void)psx_openxr_end(1,openxr_copy_native);
 }
 

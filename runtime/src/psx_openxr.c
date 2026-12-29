@@ -133,14 +133,31 @@ int psx_openxr_surface_valid(const PSXModOpenXRSurface *v) {
 }
 #if defined(PSX_OPENXR)
 #include "host_time.h"
+#if defined(__ANDROID__)
+/* Android (Pico 4 / Quest class): OpenGL ES + the Khronos Android loader. */
+#include <GLES3/gl32.h>
+#include <EGL/egl.h>
+#include <jni.h>
+#include <SDL3/SDL_system.h>
+#define XR_USE_PLATFORM_ANDROID
+#define XR_USE_GRAPHICS_API_OPENGL_ES
+#define PSX_XR_IMAGE_TYPE XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_ES_KHR
+#else
 #define WIN32_LEAN_AND_MEAN
 #include <windows.h>
 #include <unknwn.h>
 #include <GL/gl.h>
 #define XR_USE_PLATFORM_WIN32
 #define XR_USE_GRAPHICS_API_OPENGL
+#define PSX_XR_IMAGE_TYPE XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR
+#endif
 #include <openxr/openxr.h>
 #include <openxr/openxr_platform.h>
+#if defined(__ANDROID__)
+typedef XrSwapchainImageOpenGLESKHR PsxXrImage;
+#else
+typedef XrSwapchainImageOpenGLKHR PsxXrImage;
+#endif
 
 /* Frame-trace stage helper: perf ticks -> microseconds (CPU submission/wait
  * wall time only, never GPU execution time). */
@@ -153,6 +170,10 @@ static uint64_t xr_trace_us(uint64_t ticks) {
     return (uint64_t)((double)ticks * inv);
 }
 static XrInstance s_instance;
+static int s_have_bd_controller,s_have_perf_ext;
+static int s_quad_stereo;
+static int s_screen_pending=1;
+static float s_screen_pos[3],s_screen_q[4]={0,0,0,1};
 static XrSystemId s_system;
 static XrSession s_session;
 static XrSpace s_space;
@@ -166,7 +187,7 @@ static XrPath s_hand[2];
 static XrTime s_origin_reset_time;
 static unsigned s_origin_inversion_streak;
 static XrSwapchain s_chain[2];
-static XrSwapchainImageOpenGLKHR *s_images[2];
+static PsxXrImage *s_images[2];
 static uint32_t s_count[2];
 static int s_w[2],s_h[2],s_origin_valid;
 static XrView s_views[2];
@@ -232,8 +253,8 @@ static int input_initialize(void) {
             if(!check(xrCreateActionSpace(s_session,&ci,&s_pose_space[e][k]),"pose_space"))return 0;
         }
     }
-    XrPath profile;
-    if(!check(xrStringToPath(s_instance,"/interaction_profiles/oculus/touch_controller",&profile),"touch_profile"))return 0;
+    const char *profile_names[2]={"/interaction_profiles/oculus/touch_controller",
+                                   "/interaction_profiles/bytedance/pico4_controller"};
     const char *paths[2][7]={
         {"/user/hand/left/input/thumbstick","/user/hand/left/input/trigger/value",
          "/user/hand/left/input/squeeze/value","/user/hand/left/input/x/click",
@@ -243,22 +264,36 @@ static int input_initialize(void) {
          "/user/hand/right/input/squeeze/value","/user/hand/right/input/a/click",
          "/user/hand/right/input/b/click",NULL,"/user/hand/right/input/thumbstick/click"}};
     XrAction actions[7]={s_stick,s_trigger,s_squeeze,s_click[0],s_click[1],s_click[2],s_click[3]};
-    XrActionSuggestedBinding bindings[17];uint32_t n=0;
-    for(int e=0;e<2;e++)for(int a=0;a<7;a++)if(paths[e][a]) {
-        bindings[n].action=actions[a];
-        if(!check(xrStringToPath(s_instance,paths[e][a],&bindings[n].binding),"touch_input_path"))return 0;
-        n++;
-    }
     const char *pose_paths[2][2]={{"/user/hand/left/input/grip/pose","/user/hand/left/input/aim/pose"},
                                {"/user/hand/right/input/grip/pose","/user/hand/right/input/aim/pose"}};
-    for(int e=0;e<2;e++)for(int k=0;k<2;k++) {
-        bindings[n].action=s_pose_action[k];
-        if(!check(xrStringToPath(s_instance,pose_paths[e][k],&bindings[n].binding),"pose_binding"))return 0;
-        n++;
+    int suggested=0;
+    for(int pi=0;pi<2;pi++) {
+        if(pi==1 && !s_have_bd_controller)break;
+        XrPath profile;
+        if(!check(xrStringToPath(s_instance,profile_names[pi],&profile),"profile_path"))continue;
+        XrActionSuggestedBinding bindings[17];uint32_t n=0;
+        for(int e=0;e<2;e++)for(int a=0;a<7;a++)if(paths[e][a]) {
+            bindings[n].action=actions[a];
+            if(!check(xrStringToPath(s_instance,paths[e][a],&bindings[n].binding),"touch_input_path"))return 0;
+            n++;
+        }
+        for(int e=0;e<2;e++)for(int k=0;k<2;k++) {
+            bindings[n].action=s_pose_action[k];
+            if(!check(xrStringToPath(s_instance,pose_paths[e][k],&bindings[n].binding),"pose_binding"))return 0;
+            n++;
+        }
+        XrInteractionProfileSuggestedBinding suggest={XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
+        suggest.interactionProfile=profile; suggest.countSuggestedBindings=n; suggest.suggestedBindings=bindings;
+#if defined(__ANDROID__)
+        /* A runtime may reject a profile it does not offer; the other one may still work. */
+        if(check(xrSuggestInteractionProfileBindings(s_instance,&suggest),"touch_bindings"))suggested++;
+#else
+        if(!check(xrSuggestInteractionProfileBindings(s_instance,&suggest),"touch_bindings"))return 0;
+        suggested++;
+#endif
+        if(pi==0)continue;
     }
-    XrInteractionProfileSuggestedBinding suggest={XR_TYPE_INTERACTION_PROFILE_SUGGESTED_BINDING};
-    suggest.interactionProfile=profile; suggest.countSuggestedBindings=n; suggest.suggestedBindings=bindings;
-    if(!check(xrSuggestInteractionProfileBindings(s_instance,&suggest),"touch_bindings"))return 0;
+    (void)suggested;
     XrSessionActionSetsAttachInfo attach={XR_TYPE_SESSION_ACTION_SETS_ATTACH_INFO};
     attach.countActionSets=1; attach.actionSets=&s_actions;
     return check(xrAttachSessionActionSets(s_session,&attach),"attach_actions");
@@ -266,21 +301,56 @@ static int input_initialize(void) {
 static int initialize(void) {
     uint32_t count=0;
     XrExtensionProperties *ext=NULL;
+#if defined(__ANDROID__)
+    /* The Android loader needs the VM and an activity before any other call. */
+    JNIEnv *jenv=(JNIEnv*)SDL_GetAndroidJNIEnv();
+    JavaVM *jvm=NULL; jobject jactivity=(jobject)SDL_GetAndroidActivity();
+    if(jenv)(*jenv)->GetJavaVM(jenv,&jvm);
+    if(!jvm||!jactivity){s_stats.stage="android_vm";return 0;}
+    {
+        PFN_xrInitializeLoaderKHR init_loader=NULL;
+        if(!check(xrGetInstanceProcAddr(XR_NULL_HANDLE,"xrInitializeLoaderKHR",
+                  (PFN_xrVoidFunction*)&init_loader),"loader_init_proc") || !init_loader)return 0;
+        XrLoaderInitInfoAndroidKHR li={XR_TYPE_LOADER_INIT_INFO_ANDROID_KHR};
+        li.applicationVM=jvm; li.applicationContext=jactivity;
+        if(!check(init_loader((const XrLoaderInitInfoBaseHeaderKHR*)&li),"loader_init"))return 0;
+    }
+#endif
     if(!check(xrEnumerateInstanceExtensionProperties(NULL,0,&count,NULL),"extensions"))return 0;
     ext=calloc(count,sizeof *ext); if(!ext){s_stats.stage="extensions_memory";return 0;}
     for(uint32_t i=0;i<count;i++)ext[i].type=XR_TYPE_EXTENSION_PROPERTIES;
     int supported=0;
     if(check(xrEnumerateInstanceExtensionProperties(NULL,count,&count,ext),"extensions"))
         for(uint32_t i=0;i<count;i++)
+#if defined(__ANDROID__)
+            if(!strcmp(ext[i].extensionName,"XR_BD_controller_interaction"))s_have_bd_controller=1; else
+            if(!strcmp(ext[i].extensionName,"XR_EXT_performance_settings"))s_have_perf_ext=1; else
+#endif
+#if defined(__ANDROID__)
+            if(!strcmp(ext[i].extensionName,XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME))supported=1;
+#else
             if(!strcmp(ext[i].extensionName,XR_KHR_OPENGL_ENABLE_EXTENSION_NAME))supported=1;
+#endif
     free(ext);
     if(!supported){s_stats.stage="opengl_extension_missing";return 0;}
+#if defined(__ANDROID__)
+    const char *extensions[4]={XR_KHR_OPENGL_ES_ENABLE_EXTENSION_NAME,XR_KHR_ANDROID_CREATE_INSTANCE_EXTENSION_NAME};
+    uint32_t extension_count=2;
+    if(s_have_bd_controller)extensions[extension_count++]="XR_BD_controller_interaction";
+    if(s_have_perf_ext)extensions[extension_count++]="XR_EXT_performance_settings";
+#else
     const char *extensions[]={XR_KHR_OPENGL_ENABLE_EXTENSION_NAME};
+    const uint32_t extension_count=1;
+#endif
     XrInstanceCreateInfo ci={XR_TYPE_INSTANCE_CREATE_INFO};
     strcpy(ci.applicationInfo.applicationName,"PSXRecomp stereo");
     strcpy(ci.applicationInfo.engineName,"psxrecomp");
     ci.applicationInfo.apiVersion=XR_API_VERSION_1_0;
-    ci.enabledExtensionCount=1;ci.enabledExtensionNames=extensions;
+    ci.enabledExtensionCount=extension_count;ci.enabledExtensionNames=extensions;
+#if defined(__ANDROID__)
+    XrInstanceCreateInfoAndroidKHR aci={XR_TYPE_INSTANCE_CREATE_INFO_ANDROID_KHR};
+    aci.applicationVM=jvm; aci.applicationActivity=jactivity; ci.next=&aci;
+#endif
     if(!check(xrCreateInstance(&ci,&s_instance),"instance"))return 0;
     XrInstanceProperties ip={XR_TYPE_INSTANCE_PROPERTIES};
     if(check(xrGetInstanceProperties(s_instance,&ip),"instance_properties"))
@@ -288,22 +358,58 @@ static int initialize(void) {
     s_stats.runtime[sizeof s_stats.runtime-1]=0;
     XrSystemGetInfo si={XR_TYPE_SYSTEM_GET_INFO};si.formFactor=XR_FORM_FACTOR_HEAD_MOUNTED_DISPLAY;
     if(!check(xrGetSystem(s_instance,&si,&s_system),"system"))return 0;
+#if defined(__ANDROID__)
+    PFN_xrGetOpenGLESGraphicsRequirementsKHR requirements=NULL;
+    if(!check(xrGetInstanceProcAddr(s_instance,"xrGetOpenGLESGraphicsRequirementsKHR",
+                                  (PFN_xrVoidFunction*)&requirements),"graphics_requirements_proc"))return 0;
+    XrGraphicsRequirementsOpenGLESKHR req={XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_ES_KHR};
+#else
     PFN_xrGetOpenGLGraphicsRequirementsKHR requirements=NULL;
     if(!check(xrGetInstanceProcAddr(s_instance,"xrGetOpenGLGraphicsRequirementsKHR",
                                   (PFN_xrVoidFunction*)&requirements),"graphics_requirements_proc"))return 0;
     XrGraphicsRequirementsOpenGLKHR req={XR_TYPE_GRAPHICS_REQUIREMENTS_OPENGL_KHR};
+#endif
     if(!requirements || !check(requirements(s_instance,s_system,&req),"graphics_requirements"))return 0;
     GLint major=0,minor=0;glGetIntegerv(0x821B,&major);glGetIntegerv(0x821C,&minor);
     XrVersion version=XR_MAKE_VERSION(major,minor,0);
     s_stats.gl_version=version;s_stats.min_gl_version=req.minApiVersionSupported;
     s_stats.max_gl_version=req.maxApiVersionSupported;
     if(version<req.minApiVersionSupported){s_stats.stage="opengl_version";s_stats.failures++;return 0;}
+#if defined(__ANDROID__)
+    XrGraphicsBindingOpenGLESAndroidKHR binding={XR_TYPE_GRAPHICS_BINDING_OPENGL_ES_ANDROID_KHR};
+    binding.display=eglGetCurrentDisplay();binding.context=eglGetCurrentContext();
+    if(binding.display==EGL_NO_DISPLAY || binding.context==EGL_NO_CONTEXT){s_stats.stage="opengl_context";return 0;}
+    {
+        EGLint cfg_id=0; eglQueryContext(binding.display,binding.context,EGL_CONFIG_ID,&cfg_id);
+        EGLint n=0; eglGetConfigs(binding.display,NULL,0,&n);
+        EGLConfig *cfgs=calloc((size_t)(n>0?n:1),sizeof *cfgs);
+        if(cfgs){
+            eglGetConfigs(binding.display,cfgs,n,&n);
+            for(EGLint i=0;i<n;i++){EGLint id=0;eglGetConfigAttrib(binding.display,cfgs[i],EGL_CONFIG_ID,&id);
+                if(id==cfg_id){binding.config=cfgs[i];break;}}
+            free(cfgs);
+        }
+    }
+#else
     XrGraphicsBindingOpenGLWin32KHR binding={XR_TYPE_GRAPHICS_BINDING_OPENGL_WIN32_KHR};
     binding.hDC=wglGetCurrentDC();binding.hGLRC=wglGetCurrentContext();
     if(!binding.hDC || !binding.hGLRC){s_stats.stage="opengl_context";return 0;}
+#endif
     XrSessionCreateInfo sci={XR_TYPE_SESSION_CREATE_INFO};sci.next=&binding;sci.systemId=s_system;
     if(!check(xrCreateSession(s_instance,&sci,&s_session),"session"))return 0;
     if(++s_stats.session_generation==0)s_stats.session_generation=1;
+#if defined(__ANDROID__)
+    if(s_have_perf_ext) {
+        /* Ask the runtime for full clocks: without it a 2D-style load stays on low CPU/GPU levels. */
+        PFN_xrPerfSettingsSetPerformanceLevelEXT setperf=NULL;
+        xrGetInstanceProcAddr(s_instance,"xrPerfSettingsSetPerformanceLevelEXT",(PFN_xrVoidFunction*)&setperf);
+        if(setperf) {
+            XrResult rc=setperf(s_session,XR_PERF_SETTINGS_DOMAIN_CPU_EXT,XR_PERF_SETTINGS_LEVEL_BOOST_EXT);
+            XrResult rg=setperf(s_session,XR_PERF_SETTINGS_DOMAIN_GPU_EXT,XR_PERF_SETTINGS_LEVEL_BOOST_EXT);
+            fprintf(stdout,"psxrecomp: xr performance level BOOST cpu=%d gpu=%d\n",(int)rc,(int)rg);
+        } else fprintf(stdout,"psxrecomp: xr performance settings: no entry point\n");
+    } else fprintf(stdout,"psxrecomp: xr performance settings extension not available\n");
+#endif
     if(!input_initialize())return 0;
     XrReferenceSpaceCreateInfo space={XR_TYPE_REFERENCE_SPACE_CREATE_INFO};
     space.referenceSpaceType=XR_REFERENCE_SPACE_TYPE_LOCAL;space.poseInReferenceSpace.orientation.w=1;
@@ -322,6 +428,12 @@ static int initialize(void) {
     if(!s_stats.swapchain_format){s_stats.stage="color_format_missing";return 0;}
     for(int eye=0;eye<2;eye++) {
         s_w[eye]=config[eye].recommendedImageRectWidth;s_h[eye]=config[eye].recommendedImageRectHeight;
+#if defined(__ANDROID__)
+        { /* The cinema screen is a 4:3 picture of only 512x256 source pixels: a full-size eye image is wasted GPU work. */
+          int ew=1280,eh=960;const char *e;
+          if((e=getenv("PSX_XR_EYE_W")))ew=atoi(e); if((e=getenv("PSX_XR_EYE_H")))eh=atoi(e);
+          if(ew>=256&&eh>=256&&ew<=(int)s_w[eye]&&eh<=(int)s_h[eye]){s_w[eye]=ew;s_h[eye]=eh;} }
+#endif
         XrSwapchainCreateInfo sc={XR_TYPE_SWAPCHAIN_CREATE_INFO};
         sc.usageFlags=XR_SWAPCHAIN_USAGE_COLOR_ATTACHMENT_BIT;sc.format=s_stats.swapchain_format;
         sc.sampleCount=1;sc.width=s_w[eye];sc.height=s_h[eye];sc.faceCount=1;sc.arraySize=1;sc.mipCount=1;
@@ -329,7 +441,7 @@ static int initialize(void) {
         if(!check(xrEnumerateSwapchainImages(s_chain[eye],0,&s_count[eye],NULL),"images"))return 0;
         s_images[eye]=calloc(s_count[eye],sizeof *s_images[eye]);
         if(!s_images[eye]){s_stats.stage="images_memory";return 0;}
-        for(uint32_t i=0;i<s_count[eye];i++)s_images[eye][i].type=XR_TYPE_SWAPCHAIN_IMAGE_OPENGL_KHR;
+        for(uint32_t i=0;i<s_count[eye];i++)s_images[eye][i].type=PSX_XR_IMAGE_TYPE;
         if(!check(xrEnumerateSwapchainImages(s_chain[eye],s_count[eye],&s_count[eye],
                     (XrSwapchainImageBaseHeader*)s_images[eye]),"images"))return 0;
     }
@@ -488,6 +600,9 @@ void psx_openxr_stats(PSXOpenXRStats *out) {
 void psx_openxr_recenter(void) {
     hands_clear();
 #if defined(PSX_OPENXR)
+    s_screen_pending=1;
+#endif
+#if defined(PSX_OPENXR)
     s_origin_valid=0;s_origin_inversion_streak=0;
     s_stats.origin_inversion_streak=s_stats.origin_ambiguous=0;
 #endif
@@ -628,6 +743,12 @@ int psx_openxr_begin(int width,int height,double units) {
         psx_mod_stereo_reset_budget();
         (void)service_loss();psx_frame_trace_commit();return 0;}
     psx_frame_trace_add(PSX_TRACE_XR_WAIT_FRAME, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
+#if defined(__ANDROID__)
+    { /* how long the emulation thread blocks in xrWaitFrame (the headset runs at its own rate) */
+      static uint64_t acc,mx,n; uint64_t us=xr_trace_us(gl_renderer_perf_ticks()-trace_t);
+      acc+=us; if(us>mx)mx=us; if(++n==200){fprintf(stdout,"psxrecomp: xr waitframe avg=%lluus max=%lluus period=%lldus\n",
+          (unsigned long long)(acc/n),(unsigned long long)mx,(long long)(fs.predictedDisplayPeriod/1000));acc=mx=n=0;} }
+#endif
     s_stats.waits++;s_time=fs.predictedDisplayTime;s_stats.predicted_time=(uint64_t)s_time;
     /* The runtime's own clock between submissions. This is the cadence the
      * compositor saw, independent of our frame timing: delta / display period
@@ -731,6 +852,11 @@ int psx_openxr_quad(double distance,double width,double height) {
     return 0;
 #endif
 }
+#if defined(PSX_OPENXR)
+void psx_openxr_quad_stereo(int on){s_quad_stereo=on!=0;}
+#else
+void psx_openxr_quad_stereo(int on){(void)on;}
+#endif
 int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
 #if defined(PSX_OPENXR)
     if(!s_stats.frame_open)return 0;
@@ -740,7 +866,8 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
     XrCompositionLayerProjectionView pv[2]={{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW},{XR_TYPE_COMPOSITION_LAYER_PROJECTION_VIEW}};
     int complete=keep && copy && s_stats.tracking;
     int quad=s_quad_distance>0;
-    for(int eye=0;eye<(quad?1:2) && complete;eye++) {
+    const int eyes_needed=(quad && !s_quad_stereo)?1:2;
+    for(int eye=0;eye<eyes_needed && complete;eye++) {
         uint32_t index=0;
         trace_t = gl_renderer_perf_ticks();
         XrSwapchainImageAcquireInfo ai={XR_TYPE_SWAPCHAIN_IMAGE_ACQUIRE_INFO};
@@ -787,10 +914,31 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
     surface.subImage=pv[0].subImage;surface.pose.orientation.w=1;
     surface.pose.position.z=(float)-s_quad_distance;
     surface.size.width=(float)s_quad_width;surface.size.height=(float)s_quad_height;
-    const XrCompositionLayerBaseHeader *layers[]={quad?(void*)&surface:(void*)&layer};
+    XrCompositionLayerQuad surface_r=surface;
+    if(quad && s_quad_stereo && complete && s_screen_pending) {
+        /* Centre the screen on the head: straight ahead at eye height, upright, facing the viewer. */
+        const XrPosef *a=&s_views[0].pose,*b=&s_views[1].pose;
+        const float hx=(a->position.x+b->position.x)*.5f,hy=(a->position.y+b->position.y)*.5f,hz=(a->position.z+b->position.z)*.5f;
+        const float qx=a->orientation.x,qy=a->orientation.y,qz=a->orientation.z,qw=a->orientation.w;
+        const float th=atan2f(2.f*(qx*qz+qw*qy),1.f-2.f*(qx*qx+qy*qy));
+        s_screen_pos[0]=hx-sinf(th)*(float)s_quad_distance;s_screen_pos[1]=hy;s_screen_pos[2]=hz-cosf(th)*(float)s_quad_distance;
+        s_screen_q[0]=0;s_screen_q[1]=sinf(th*.5f);s_screen_q[2]=0;s_screen_q[3]=cosf(th*.5f);
+        s_screen_pending=0;
+    }
+    if(quad && s_quad_stereo) {
+        surface.pose.position.x=s_screen_pos[0];surface.pose.position.y=s_screen_pos[1];surface.pose.position.z=s_screen_pos[2];
+        surface.pose.orientation.x=s_screen_q[0];surface.pose.orientation.y=s_screen_q[1];
+        surface.pose.orientation.z=s_screen_q[2];surface.pose.orientation.w=s_screen_q[3];
+        surface_r=surface;
+        /* World-locked screen in the room, one eye-specific quad per eye. */
+        surface.space=s_space;surface_r.space=s_space;
+        surface.eyeVisibility=XR_EYE_VISIBILITY_LEFT;surface_r.eyeVisibility=XR_EYE_VISIBILITY_RIGHT;
+        surface.subImage=pv[0].subImage;surface_r.subImage=pv[1].subImage;
+    }
+    const XrCompositionLayerBaseHeader *layers[]={quad?(void*)&surface:(void*)&layer,(void*)&surface_r};
     XrFrameEndInfo end={XR_TYPE_FRAME_END_INFO};end.displayTime=s_time;
     end.environmentBlendMode=XR_ENVIRONMENT_BLEND_MODE_OPAQUE;
-    end.layerCount=complete?1:0;end.layers=complete?layers:NULL;
+    end.layerCount=complete?((quad && s_quad_stereo)?2:1):0;end.layers=complete?layers:NULL;
     trace_t = gl_renderer_perf_ticks();
     int ok=check(xrEndFrame(s_session,&end),"end_frame");s_stats.frame_open=0;
     psx_frame_trace_add(PSX_TRACE_XR_END_FRAME, xr_trace_us(gl_renderer_perf_ticks()-trace_t));

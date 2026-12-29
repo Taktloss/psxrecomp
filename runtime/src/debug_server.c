@@ -6912,6 +6912,7 @@ static void handle_gte_state(int id, const char *json)
     send_fmt("%s", buf);
 }
 
+
 /* Dump recent GTE RTPS/RTPT projections (inputs + outputs) from the always-on
  * GTE ring. {"cmd":"gte_ring_dump","count":N,"newest":1,"frame":F} — frame
  * optional (omit or -1 for all). Used to find flattened/degenerate character
@@ -10364,6 +10365,36 @@ static void handle_get_snapshots(int id, const char *json)
  * viewer (and the harness Read tool) accepts, and nothing new to link against
  * — which keeps the self-contained static runtime self-contained. */
 #include "png_write.h"   /* png_write_rgb + zlib/CRC helpers (shared with Beetle) */
+
+/* Stereo depth map dump: {"cmd":"stereo_depth_dump","enable":1,"path":"depth.png","age":0}.
+ * Grey = 1/z (white near), black = no geometry. */
+static void handle_stereo_depth_dump(int id, const char *json)
+{
+    extern const uint8_t *stereo_depth_get(int, int *, int *, uint64_t *);
+    extern void stereo_depth_set_enabled(int);
+    extern uint32_t stereo_depth_last_tri_count(void);
+    extern uint64_t stereo_depth_life_3d(void), stereo_depth_life_2d(void);
+    char path[256];
+    int en = json_get_int(json, "enable", -1);
+    if (en >= 0) stereo_depth_set_enabled(en);
+    int age = json_get_int(json, "age", 0);
+    int pw = 0, ph = 0; uint64_t gen = 0;
+    const uint8_t *m = stereo_depth_get(age, &pw, &ph, &gen);
+    if (!json_get_str(json, "path", path, sizeof path)) snprintf(path, sizeof path, "psx_depth.png");
+    if (!m) { send_fmt("{\"id\":%d,\"ok\":true,\"generation\":0,\"tris\":0}", id); return; }
+    const int w = 256, h = 128;
+    uint8_t *rgb = (uint8_t *)malloc((size_t)w * h * 3);
+    if (!rgb) { send_err(id, "oom"); return; }
+    for (int i = 0; i < w * h; i++) rgb[i*3] = rgb[i*3+1] = rgb[i*3+2] = m[i];
+    FILE *f = fopen(path, "wb");
+    int ok = 0;
+    if (f) { ok = png_write_rgb(f, rgb, w, h); fclose(f); }
+    free(rgb);
+    send_fmt("{\"id\":%d,\"ok\":%s,\"generation\":%llu,\"tris\":%u,\"life3d\":%llu,\"life2d\":%llu,\"pic_w\":%d,\"pic_h\":%d,\"path\":\"%s\"}",
+             id, ok ? "true" : "false", (unsigned long long)gen, stereo_depth_last_tri_count(),
+             (unsigned long long)stereo_depth_life_3d(), (unsigned long long)stereo_depth_life_2d(), pw, ph, path);
+}
+
 
 /* Capture the actual host overlay bitmap without opening or focusing a
  * desktop window. Input still comes through the normal host pad path. */
@@ -16828,6 +16859,7 @@ static const CmdEntry s_commands[] = {
 #endif
     { "gte_state",         handle_gte_state },
     { "gte_ring_dump",     handle_gte_ring_dump },
+    { "stereo_depth_dump", handle_stereo_depth_dump },
     { "gte_intpl_dump",    handle_gte_intpl_dump },
     { "gte_frame_stats",   handle_gte_frame_stats },
     { "gte_latch_dump",    handle_gte_latch_dump },

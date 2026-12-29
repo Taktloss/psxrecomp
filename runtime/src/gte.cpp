@@ -9,6 +9,7 @@
 #include "pgxp.h"
 #include "gte_nclip_stats.h"
 #include "render_pass_projection.h"
+#include "stereo_depth.h"
 #include <algorithm>
 #include <cstdlib>
 #include <cstdio>
@@ -1340,6 +1341,12 @@ void gte_rtps(GTEState* gte, uint32_t instr) {
     gte->FLAG = 0;
     gte_rtps_internal(gte, gte->V0, true, instr);
     gte->set_error_flag();
+    if (stereo_depth_enabled()) {
+        const int32_t x[3] = {(int16_t)(gte->SXY[0] & 0xFFFF), (int16_t)(gte->SXY[1] & 0xFFFF), (int16_t)(gte->SXY[2] & 0xFFFF)};
+        const int32_t y[3] = {(int16_t)((uint32_t)gte->SXY[0] >> 16), (int16_t)((uint32_t)gte->SXY[1] >> 16), (int16_t)((uint32_t)gte->SXY[2] >> 16)};
+        const int32_t z[3] = {(int32_t)gte->SZ[1], (int32_t)gte->SZ[2], (int32_t)gte->SZ[3]};
+        stereo_depth_note_rtps_fifo(x, y, z);
+    }
 }
 
 // RTPT (0x30) — triple vertex, only last sets MAC0
@@ -1349,6 +1356,12 @@ void gte_rtpt(GTEState* gte, uint32_t instr) {
     gte_rtps_internal(gte, gte->V1, false, instr);
     gte_rtps_internal(gte, gte->V2, true, instr);
     gte->set_error_flag();
+    if (stereo_depth_enabled()) {
+        const int32_t x[3] = {(int16_t)(gte->SXY[0] & 0xFFFF), (int16_t)(gte->SXY[1] & 0xFFFF), (int16_t)(gte->SXY[2] & 0xFFFF)};
+        const int32_t y[3] = {(int16_t)((uint32_t)gte->SXY[0] >> 16), (int16_t)((uint32_t)gte->SXY[1] >> 16), (int16_t)((uint32_t)gte->SXY[2] >> 16)};
+        const int32_t z[3] = {(int32_t)gte->SZ[1], (int32_t)gte->SZ[2], (int32_t)gte->SZ[3]};
+        stereo_depth_note_tri(x, y, z);
+    }
 }
 
 // ---------------------------------------------------------------------------
