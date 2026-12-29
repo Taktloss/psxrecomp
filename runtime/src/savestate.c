@@ -527,19 +527,75 @@ static int savestate_format_slot_path(int slot, const char* extension, char* out
     if (!out || cap == 0) return 0;
     out[0] = '\0';
     if (!s_configured || !s_content_scope_valid) return 0;
-    if (slot < 0 || slot > SAVESTATE_QUICK_SLOT) return 0;
+    if (slot < 0 || slot > SAVESTATE_AUTO_SLOT) return 0;
     /* Keyed by entry_pc so slots from different games in a shared dir never
      * collide; boot_state_load also rejects a mismatched entry_pc internally. */
-    if (slot == SAVESTATE_QUICK_SLOT)
-        length = snprintf(out, cap, "%s%sstate_%08X%s%s_quick.%s",
+    if (slot >= SAVESTATE_QUICK_SLOT)
+        length = snprintf(out, cap, "%s%sstate_%08X%s%s_%s.%s",
                  s_dir, (s_dir[0] ? "/" : ""), (unsigned)s_entry_pc,
-                 s_disc_token, s_content_token, extension);
+                 s_disc_token, s_content_token,
+                 slot == SAVESTATE_AUTO_SLOT ? "auto" : "quick", extension);
     else
         length = snprintf(out, cap, "%s%sstate_%08X%s%s_slot%02d.%s",
              s_dir, (s_dir[0] ? "/" : ""), (unsigned)s_entry_pc,
              s_disc_token, s_content_token, slot, extension);
     if (length < 0 || (size_t)length >= cap) { out[0] = '\0'; return 0; }
     return 1;
+}
+
+static char s_auto_receipt[600];
+
+void savestate_set_auto_receipt(const char* file) {
+    snprintf(s_auto_receipt, sizeof s_auto_receipt, "%s", file ? file : "");
+}
+
+static void write_auto_receipt(const char* state) {
+    FILE* f = s_auto_receipt[0] ? fopen(s_auto_receipt, "wb") : NULL;
+    if (!f) return;
+    fprintf(f, "%08X\n%s\n", (unsigned)boot_state_build_id(), state);
+    fclose(f);
+}
+
+int savestate_auto_ready(void) {
+    char id[32], state[640];
+    FILE* f = s_auto_receipt[0] ? fopen(s_auto_receipt, "rb") : NULL;
+    int ok;
+    if (!f) return 0;
+    ok = fgets(id, sizeof id, f) && fgets(state, sizeof state, f);
+    fclose(f);
+    if (!ok || strtoul(id, NULL, 16) != boot_state_build_id()) return 0;
+    state[strcspn(state, "\r\n")] = '\0';
+    f = fopen(state, "rb");
+    if (!f) return 0;
+    ok = fgetc(f) != EOF;
+    fclose(f);
+    return ok;
+}
+
+int savestate_parse_load_slot(const char* text) {
+    char* end = NULL;
+    long slot;
+    if (!text || !*text) return -1;
+    if (!strcmp(text, "auto")) return SAVESTATE_AUTO_SLOT;
+    slot = strtol(text, &end, 10);
+    return *end == '\0' && slot >= 0 && slot < SAVESTATE_SLOTS ? (int)slot : -1;
+}
+
+/* The program saves by itself while it is being left, and may be ended before
+ * it is done: the last good file stays until the new one is complete. */
+static int save_auto_file(const CPUState* cpu, const char* path) {
+    char half[620];
+    if (snprintf(half, sizeof half, "%s.new", path) >= (int)sizeof half) return 0;
+    if (!boot_state_save(cpu, s_bios_checksum, s_entry_pc, half)) return 0;
+#if defined(_WIN32)
+    remove(path);                      /* rename does not replace there */
+#endif
+    if (!rename(half, path)) {
+        write_auto_receipt(path);
+        return 1;
+    }
+    remove(half);
+    return 0;
 }
 
 int savestate_slot_path(int slot, char* out, size_t cap) {
@@ -793,7 +849,7 @@ static int request_save_inner(int slot) {
         psx_frontend_on_savestate_refused(0, slot, "Save states are not available yet");
         return 0;
     }
-    if (slot < 0 || slot > SAVESTATE_QUICK_SLOT) return 0;
+    if (slot < 0 || slot > SAVESTATE_AUTO_SLOT) return 0;
     s_save_failed = 0;
     s_last_save_pc = 0; /* block netplay transfer until this write stamps a PC */
     s_save_defer_slot = -1;
@@ -813,7 +869,7 @@ static int request_load_inner(int slot) {
         psx_frontend_on_savestate_refused(1, slot, "Save states are not available yet");
         return 0;
     }
-    if (slot < 0 || slot > SAVESTATE_QUICK_SLOT) return 0;
+    if (slot < 0 || slot > SAVESTATE_AUTO_SLOT) return 0;
     if (!psx_hle_scheduler_enabled()) {
         /* LLE (host-fiber) mode: the restore longjmp target lives on the
          * scheduler fiber; cross-fiber unwind is unsafe. HLE is the default. */
@@ -1014,11 +1070,13 @@ void savestate_poll(CPUState* cpu, uint32_t resume_pc) {
                  * the block leader the interrupt path would resume at). */
                 CPUState snap = *cpu;
                 snap.pc = pc;
-                int ok = boot_state_save(&snap, s_bios_checksum, s_entry_pc, path);
+                const int automatic = slot == SAVESTATE_AUTO_SLOT;
+                int ok = automatic ? save_auto_file(&snap, path)
+                                   : boot_state_save(&snap, s_bios_checksum, s_entry_pc, path);
                 if (ok) {
                     s_last_save_pc = pc;
                     s_save_failed = 0;
-                    (void)savestate_capture_thumb(slot);
+                    if (!automatic) (void)savestate_capture_thumb(slot);
                     savestate_write_hd_residency(slot);
                 } else {
                     s_last_save_pc = 0;

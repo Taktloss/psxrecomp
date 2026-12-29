@@ -27,6 +27,14 @@ extern "C" {
 #define PSX_MENU_ABI_VERSION 2
 /* PsxMenuHost.default_selection is present (appended, ABI-compatible). */
 #define PSX_MENU_HOST_HAS_DEFAULT_SELECTION 1
+/* PsxMenuHost.auto_save is present (appended, ABI-compatible). */
+#define PSX_MENU_HOST_HAS_AUTO_SAVE 1
+
+/* Save the game by itself (SAVESTATE_AUTO_SLOT), without a word on screen.
+ * From any thread. Not in netplay, and not while the game stands still. */
+void psx_auto_save_request(void);
+/* 1 while the save asked for is still to be written; gives up after a moment. */
+int  psx_auto_save_busy(void);
 
 /* request_exit */
 enum {
@@ -84,6 +92,9 @@ typedef struct PsxMenuHost {
      * provider keeps the title's default presentation: it may decline to
      * attach when it would only add a menu the title did not have. */
     int default_selection;
+    /* psx_auto_save_request(). A pause asked for right after it waits until
+     * the save is written: a game that stands still cannot be saved. */
+    void (*auto_save)(void);
 } PsxMenuHost;
 
 typedef struct PsxMenuProvider {

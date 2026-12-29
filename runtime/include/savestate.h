@@ -25,6 +25,9 @@ extern "C" {
 #define SAVESTATE_SLOTS 12
 /* Independent quick-save file; the manual menu still has twelve slots. */
 #define SAVESTATE_QUICK_SLOT SAVESTATE_SLOTS
+/* A file the program writes by itself, e.g. when the player leaves. Says
+ * nothing on screen, has no picture, and never touches the player's slots. */
+#define SAVESTATE_AUTO_SLOT (SAVESTATE_SLOTS + 1)
 #define SAVESTATE_THUMB_W 128
 #define SAVESTATE_THUMB_H 96
 
@@ -91,6 +94,16 @@ int savestate_slot_path(int slot, char* out, size_t cap);
 /* Read/write a slot file (malloc'd buffer for read). Returns 1 on success. */
 int savestate_read_slot(int slot, uint8_t** data_out, size_t* size_out);
 int savestate_write_slot(int slot, const void* data, size_t size);
+
+/* A small file that says which automatic save there is and which build wrote
+ * it, for a frontend that asks before a session exists. NULL: none is kept. */
+void savestate_set_auto_receipt(const char* file);
+
+/* 1 when the last automatic save exists and this build can load it. */
+int savestate_auto_ready(void);
+
+/* PSX_LOAD_SLOT: "0".."11", or "auto" for the automatic save. -1: neither. */
+int savestate_parse_load_slot(const char* text);
 
 /* 1 if the slot file exists and is non-empty. */
 int savestate_slot_exists(int slot);

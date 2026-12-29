@@ -1094,6 +1094,11 @@ static void boot_state_append_reason(char* reason, size_t reason_cap,
     snprintf(reason + n, reason_cap - n, "%s", part);
 }
 
+uint32_t boot_state_build_id(void) {
+    return ((uint32_t)PSX_OVERLAY_CODEGEN_HASH * 16777619u) ^ BOOT_STATE_IMPLEMENTATION_KEY ^
+           ((uint32_t)BOOT_STATE_VERSION << 24);
+}
+
 int boot_state_check_buffer(const uint8_t* file, size_t file_len,
                             uint32_t bios_checksum, uint32_t entry_pc,
                             char* reason, size_t reason_cap) {

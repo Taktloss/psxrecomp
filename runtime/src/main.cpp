@@ -1088,6 +1088,10 @@ extern "C" void psx_frontend_on_savestate_notify(int is_load, int slot, int ok) 
         psx_savestate_menu_note_slots_changed();
     if (is_load && ok)
         savestate_input_guard_arm();
+    if (slot == SAVESTATE_AUTO_SLOT) {      /* nobody asked for a save: no message */
+        if (is_load && !ok) host_osd_push("The automatic save could not be loaded", 5000);
+        return;
+    }
     if (slot == SAVESTATE_QUICK_SLOT) {
         snprintf(buf, sizeof(buf), "%s", is_load
                  ? (ok ? "Quick loaded" : "Quick load failed")
@@ -1108,7 +1112,7 @@ extern "C" void psx_frontend_on_savestate_notify(int is_load, int slot, int ok) 
 
 extern "C" void psx_frontend_on_savestate_refused(int is_load, int slot,
                                                   const char *reason) {
-    (void)is_load; (void)slot;
+    if (slot == SAVESTATE_AUTO_SLOT && !is_load) return;
     host_osd_push(reason, 3000);
 }
 
@@ -4867,10 +4871,7 @@ static void openxr_ready_report_tick(uint64_t frames) {
         const bool load_expected = load && *load;
         int load_slot = -1;
         if (load_expected) {
-            char *end = nullptr;
-            const long parsed = std::strtol(load, &end, 10);
-            if (end && *end == '\0' && parsed >= 0 && parsed < SAVESTATE_SLOTS)
-                load_slot = static_cast<int>(parsed);
+            load_slot = savestate_parse_load_slot(load);
         }
         psx_openxr_ready_load_begin_execution(
             &load_state, g_openxr_ready_execution_generation,
@@ -9091,6 +9092,8 @@ static void recover_disconnected_controllers() {
     }
 }
 
+static bool auto_save_before_quit(void);
+
 static bool drain_host_events() {
     SDL_Event ev;
     while (SDL_PollEvent(&ev)) {
@@ -9102,6 +9105,7 @@ static bool drain_host_events() {
                 netplay_soft_exit("sdl_window_close");
                 return false;
             }
+            if (auto_save_before_quit()) continue;
             psx_crash_trace_set_exit_origin("sdl_window_close");
             shutdown_runtime();
             std::exit(0);
@@ -17458,6 +17462,7 @@ PsxMenuHost g_menu_host = {
 #endif
     nullptr,
     0,
+    psx_auto_save_request,
 };
 
 int ovl_sink(const void* ev, void*) { return g_ovl && g_ovl->event ? g_ovl->event(g_ovl->ctx, ev) : 0; }
@@ -17551,7 +17556,50 @@ static void recomp_overlay_detach(void) {
     psx_runtime_menu_set_fallback_enabled(1);
 }
 
+/* The automatic save. Only the running game reaches a point where its state
+ * can be written, so whoever pauses or ends it waits for that, but not long. */
+enum { AUTO_SAVE_IDLE, AUTO_SAVE_WANTED, AUTO_SAVE_STAGED };
+static constexpr uint64_t AUTO_SAVE_PATIENCE_MS = 400;
+static std::atomic<int> g_auto_save{AUTO_SAVE_IDLE};
+static uint64_t g_auto_save_since = 0;
+static bool g_auto_save_then_quit = false;
+
+extern "C" void psx_auto_save_request(void) {
+    int idle = AUTO_SAVE_IDLE;
+    g_auto_save.compare_exchange_strong(idle, AUTO_SAVE_WANTED);
+}
+
+extern "C" int psx_auto_save_busy(void) { return g_auto_save.load() != AUTO_SAVE_IDLE; }
+
+/* Once per picture on the main thread, also while the game is paused. */
+static void auto_save_service(void) {
+    const uint64_t now = SDL_GetTicks();
+    if (g_auto_save.load() == AUTO_SAVE_WANTED) {
+        const bool can = !psx_netplay_active() && !savestate_title_blocked() && !savestate_pending() &&
+                         psx_host_pause_depth() == 0 && savestate_request_save(SAVESTATE_AUTO_SLOT);
+        g_auto_save_since = now;
+        g_auto_save = can ? AUTO_SAVE_STAGED : AUTO_SAVE_IDLE;
+    } else if (g_auto_save.load() == AUTO_SAVE_STAGED &&
+               (!savestate_pending() || now - g_auto_save_since > AUTO_SAVE_PATIENCE_MS)) {
+        g_auto_save = AUTO_SAVE_IDLE;
+    }
+    if (g_auto_save_then_quit && !psx_auto_save_busy()) {
+        psx_crash_trace_set_exit_origin("sdl_window_close");
+        shutdown_runtime();
+        std::exit(0);
+    }
+}
+
+/* The window is being closed: true when the program ends a moment later instead. */
+static bool auto_save_before_quit(void) {
+    if (g_auto_save_then_quit) return false;       /* asked again: at once */
+    psx_auto_save_request();
+    g_auto_save_then_quit = true;
+    return true;
+}
+
 static void host_pause_service(void) {
+    auto_save_service();
     if (!g_ovl_on) return;
     mh_refresh_snapshot();
     if (const int disc = g_ovl_disc_req.exchange(0)) {
@@ -17563,7 +17611,7 @@ static void host_pause_service(void) {
         std::fprintf(stdout, "psxrecomp: in-game menu disc %d -> %d\n", disc, rc);
     }
     psx_host_set_ui_capture(ovl_open());
-    const bool want = g_ovl_pause_wanted != 0 && ovl_open();
+    const bool want = g_ovl_pause_wanted != 0 && ovl_open() && !psx_auto_save_busy();
     if (want && !g_ovl_pause_held) g_ovl_pause_held = psx_host_pause_push("overlay") != 0;
     else if (!want && g_ovl_pause_held) { psx_host_pause_pop(); g_ovl_pause_held = false; }
     PsxHostVideoSettings video{};
@@ -17790,6 +17838,7 @@ int main(int argc, char** argv) {
     launcher_boot_timing_mark("host:main_enter");
 #endif
     psx_host_pause_set_refuse_probe(host_pause_refuse_netplay);
+    savestate_set_auto_receipt((exe_dir_from_argv(argv[0]) / "autosave.txt").string().c_str());
 
     /* --audit-mod-plugins <manifest-root>...: build-time check, no emulation.
      * Every trusted implementation this executable registered must be named
@@ -21907,19 +21956,24 @@ session_reboot:
         psx_rewind_set_depth((uint32_t)g_rewind_depth);
         psx_rewind_set_interval((uint32_t)g_rewind_interval);
         psx_rewind_configure(memory_get_bios_checksum(), game_entry_pc);
-        /* Headless load: PSX_LOAD_SLOT=N stages slot load (0..11)
+        /* Headless load: PSX_LOAD_SLOT=N stages slot load (0..11, or "auto")
          * at the next safe block boundary after boot. */
         if (const char *ls = std::getenv("PSX_LOAD_SLOT"); ls && *ls) {
-            char *end = nullptr;
-            const long parsed = std::strtol(ls, &end, 10);
-            if (!end || *end != '\0' || parsed < 0 || parsed >= SAVESTATE_SLOTS) {
+            const int slot = savestate_parse_load_slot(ls);
+            char why[256] = {0};
+            if (slot < 0) {
                 openxr_ready_record_load_request(
                     -1, "state_load_request_invalid");
                 std::fprintf(stderr,
-                             "psxrecomp: PSX_LOAD_SLOT=%s ignored (expected 0..%d)\n",
+                             "psxrecomp: PSX_LOAD_SLOT=%s ignored (expected 0..%d or auto)\n",
                              ls, SAVESTATE_SLOTS - 1);
+            } else if (slot == SAVESTATE_AUTO_SLOT && !psx_netplay_active() &&
+                       !savestate_slot_compatible(slot, why, sizeof why)) {
+                /* Another build or other mods: the game starts as always. */
+                openxr_ready_record_load_request(slot, "state_load_request_refused");
+                host_osd_push("The automatic save does not fit. The game starts anew.", 5000);
+                std::fprintf(stderr, "psxrecomp: PSX_LOAD_SLOT=auto refused: %s\n", why);
             } else {
-                const int slot = static_cast<int>(parsed);
                 if (psx_netplay_active()) {
                     openxr_ready_record_load_request(
                         slot, "state_load_unavailable_netplay");

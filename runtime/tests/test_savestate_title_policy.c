@@ -86,7 +86,38 @@ static void check_pending_status(int pending) {
     if (!pending) assert(strstr(json, "\"wait\":\"\""));
 }
 
+static uint32_t build_id = 0x1234u;
+uint32_t boot_state_build_id(void) { return build_id; }
+
+/* What a frontend asks before a session exists: is there an automatic save this build can load? */
+static void check_auto_receipt(void) {
+    const char* note = "policy_test_autosave.txt";
+    const char* state = "policy_test_state.pst";
+    FILE* f;
+    remove(note);
+    savestate_set_auto_receipt(NULL);
+    assert(!savestate_auto_ready());
+    savestate_set_auto_receipt(note);
+    assert(!savestate_auto_ready());                   /* no note yet */
+    write_auto_receipt(state);
+    remove(state);
+    assert(!savestate_auto_ready());                   /* the state is gone */
+    f = fopen(state, "wb");
+    assert(f && fputc(1, f) == 1 && !fclose(f));
+    assert(savestate_auto_ready());
+    build_id = 0x1235u;
+    assert(!savestate_auto_ready());                   /* another build */
+    build_id = 0x1234u;
+    f = fopen(note, "wb");
+    assert(f && !fclose(f));
+    assert(!savestate_auto_ready());                   /* a broken note */
+    remove(note);
+    remove(state);
+    savestate_set_auto_receipt(NULL);
+}
+
 int main(void) {
+    check_auto_receipt();
     CPUState cpu;
     const uint8_t blob = 1;
     static const PSXModNetplayProfile profile = {
@@ -113,8 +144,21 @@ int main(void) {
         assert(!savestate_request_save(SAVESTATE_QUICK_SLOT));
         assert(!savestate_request_load(SAVESTATE_QUICK_SLOT));
         savestate_set_title_blocked(0);
-        assert(!savestate_slot_path(SAVESTATE_QUICK_SLOT + 1, quick, sizeof quick));
-        assert(!savestate_request_save(SAVESTATE_QUICK_SLOT + 1));
+        /* The automatic save has a file of its own, too. */
+        char automatic[700];
+        assert(savestate_slot_path(SAVESTATE_AUTO_SLOT, automatic, sizeof automatic));
+        assert(strstr(automatic, "_auto.pst") && strcmp(automatic, quick));
+        assert(savestate_request_save(SAVESTATE_AUTO_SLOT) && s_save_pending == SAVESTATE_AUTO_SLOT);
+        assert(savestate_request_load(SAVESTATE_AUTO_SLOT) && s_load_pending == SAVESTATE_AUTO_SLOT);
+        savestate_set_title_blocked(1);
+        savestate_set_title_blocked(0);
+        /* PSX_LOAD_SLOT: a manual slot or the automatic save, nothing else. */
+        assert(savestate_parse_load_slot("0") == 0 && savestate_parse_load_slot("11") == 11);
+        assert(savestate_parse_load_slot("auto") == SAVESTATE_AUTO_SLOT);
+        assert(savestate_parse_load_slot("12") == -1 && savestate_parse_load_slot("13") == -1);
+        assert(savestate_parse_load_slot("") == -1 && savestate_parse_load_slot("1x") == -1 && savestate_parse_load_slot("autos") == -1);
+        assert(!savestate_slot_path(SAVESTATE_AUTO_SLOT + 1, quick, sizeof quick));
+        assert(!savestate_request_save(SAVESTATE_AUTO_SLOT + 1));
         refusals = 0;
     }
     assert(!savestate_title_blocked());

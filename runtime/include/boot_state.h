@@ -191,6 +191,10 @@ int boot_state_load_buffer_quiet(const uint8_t* file, size_t file_len,
                                  uint32_t bios_checksum, uint32_t entry_pc,
                                  CPUState* cpu);
 
+/* Changes whenever a new build can no longer load the states of the old one:
+ * lets a frontend tell before a session exists. */
+uint32_t boot_state_build_id(void);
+
 /* Header-only integrity check (no section inflate/apply). Returns 1 if this
  * build can load the image; 0 and fills reason (when non-NULL) on reject. */
 int  boot_state_check_buffer(const uint8_t* file, size_t file_len,
