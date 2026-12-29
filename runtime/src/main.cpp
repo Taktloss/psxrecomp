@@ -36,6 +36,8 @@
 #include "psx_bios_backend.h"
 #include "psx_bios_module.h"
 #include "psx_cycles.h"
+#include "psx_native_idle_wait.h"
+#include "timers.h"
 #include "starvation_ring.h"
 #include "load_accel.h"
 #include "savestate.h"
@@ -18316,6 +18318,12 @@ int main(int argc, char** argv) {
                 psx_idle_skip_set_store_counter_sites(
                     gc.runtime.idle_skip_store_counter_sites.data(),
                     (int)gc.runtime.idle_skip_store_counter_sites.size());
+                psx_idle_skip_set_poll_limit(timers_cycles_to_hblank_step);
+                psx_idle_skip_set_poll_sites(
+                    gc.runtime.idle_skip_poll_sites.data(),
+                    (int)gc.runtime.idle_skip_poll_sites.size());
+                if (gc.runtime.idle_skip_audited_only)
+                    psx_idle_skip_set_audited_only(1);
                 const int build_wait_sites = psx_build_idle_wait_configure();
                 std::fprintf(stdout, "psxrecomp: idle_skip %s%s\n",
                              g_idle_skip_enabled ? "enabled" : "disabled",

@@ -270,6 +270,12 @@ uint32_t timers_cycles_to_irq(uint32_t i_mask) {
     return best;
 }
 
+uint32_t timers_cycles_to_hblank_step(void) {
+    if (timer_uses_sysclk(1)) return 0u;
+    const uint32_t div = timer_divisor(1);
+    return div > timer_frac[1] ? div - timer_frac[1] : 0u;
+}
+
 uint32_t timers_read(uint32_t addr) {
     int timer = (addr - TIMER_BASE) >> 4;
     int reg   = (addr - TIMER_BASE) & 0x0F;

@@ -728,6 +728,92 @@ void psx_idle_skip_set_audited_only(int enabled) {
     if (s_idle_audited_only) *s_track = 0;
 }
 
+/* Poll sites (opt-in: [runtime] idle_skip_poll_sites). Some games pace a frame
+ * with `do n = VSync(-1); while (n < target);`. The call reads GPUSTAT and the
+ * HBlank counter and stores both to its own frame, so the gates above refuse
+ * it, though nothing in a pass can end the loop: only an interrupt handler
+ * moves n. That, and that it reads no other
+ * counter, is the title's audit; the rest is checked here. The
+ * pass just run must match the one before it in every register, its number of
+ * stores and MMIO accesses and its length, and the length must have been seen
+ * IDLE_STREAK_MIN times in a row at this site. A pass an interrupt landed in is
+ * longer, so its possibly stale count never starts a skip.
+ *
+ * The passes left out are copies of that pass: a skip ends on the site strictly
+ * before the next device event and before the HBlank counter steps, so neither
+ * an interrupt nor a value the loop reads can fall into it. */
+static uint32_t s_poll_sites[IDLE_SITES_MAX];
+static int      s_poll_site_count = 0;
+static uint32_t (*s_poll_limit)(void) = NULL;
+static uint32_t s_poll_pc = 0, s_poll_quantum = 0, s_poll_streak = 0;
+static uint32_t s_poll_gpr[32], s_poll_hi = 0, s_poll_lo = 0;
+static uint64_t s_poll_cycle = 0, s_poll_stores = 0, s_poll_mmio = 0;
+static uint64_t s_poll_pass_stores = 0, s_poll_pass_mmio = 0;
+
+static void idle_poll_reset(void) {
+    s_poll_pc = 0;
+    s_poll_quantum = 0;
+    s_poll_streak = 0;
+}
+void psx_idle_skip_set_poll_sites(const uint32_t *pcs, int n) {
+    if (n < 0 || !pcs) n = 0;
+    if (n > IDLE_SITES_MAX) n = IDLE_SITES_MAX;
+    for (int i = 0; i < n; i++) s_poll_sites[i] = pcs[i];
+    s_poll_site_count = n;
+    idle_poll_reset();
+}
+void psx_idle_skip_set_poll_limit(uint32_t (*cycles_to_step)(void)) { s_poll_limit = cycles_to_step; }
+static int idle_poll_listed(uint32_t pc) {
+    for (int i = 0; i < s_poll_site_count; i++)
+        if (s_poll_sites[i] == pc) return 1;
+    return 0;
+}
+
+static void idle_poll_note(CPUState *cpu, uint32_t pc) {
+    extern uint64_t g_guest_store_count, g_mmio_access_count;
+    const uint64_t now = psx_cycle_count;
+    const uint64_t pass = now - s_poll_cycle;
+    const uint64_t stores = g_guest_store_count - s_poll_stores;
+    const uint64_t mmio = g_mmio_access_count - s_poll_mmio;
+    const int same = pc == s_poll_pc && cpu->hi == s_poll_hi && cpu->lo == s_poll_lo &&
+        memcmp(&cpu->gpr[1], &s_poll_gpr[1], 31u * sizeof cpu->gpr[1]) == 0 &&
+        stores == s_poll_pass_stores && mmio == s_poll_pass_mmio;
+    if (pc != s_poll_pc) idle_poll_reset();
+    s_poll_pc = pc;
+    memcpy(&s_poll_gpr[1], &cpu->gpr[1], 31u * sizeof cpu->gpr[1]);
+    s_poll_hi = cpu->hi;
+    s_poll_lo = cpu->lo;
+    s_poll_cycle = now;
+    s_poll_stores = g_guest_store_count;
+    s_poll_mmio = g_mmio_access_count;
+    s_poll_pass_stores = stores;
+    s_poll_pass_mmio = mmio;
+    if (pass == 0 || pass > IDLE_QUANTUM_MAX) return;
+    const uint32_t q = (uint32_t)pass;
+    if (s_poll_streak < IDLE_STREAK_MIN) {
+        s_poll_streak = same && q == s_poll_quantum ? s_poll_streak + 1u : 1u;
+        s_poll_quantum = q;
+        if (s_poll_streak < IDLE_STREAK_MIN) return;
+    } else if (!same || q != s_poll_quantum) {
+        return;                          /* interrupt or timer step inside it */
+    }
+    if (!s_poll_limit) return;
+    uint32_t dist = devices_cycles_to_next_idle_event();
+    const uint32_t step = s_poll_limit();
+    if (step < dist) dist = step;
+    /* Both count from the last device service, see below. */
+    const uint64_t lag = now > s_devices_synced_cycle ? now - s_devices_synced_cycle : 0;
+    if ((uint64_t)dist <= lag + q) return;
+    const uint32_t k = (uint32_t)((dist - lag - 1u) / q);
+    if (k == 0 || (uint64_t)k * q > IDLE_SKIP_MAX_CYCLES) return;
+    g_idle_skip_count++;
+    g_idle_skip_cycles += (uint64_t)k * q;
+    g_idle_skip_last_pc = pc;
+    g_idle_skip_last_quantum = q;
+    psx_advance_cycles(k * q);
+    s_poll_cycle = psx_cycle_count;
+}
+
 void psx_idle_note_check(CPUState *cpu, uint32_t check_pc) {
 #ifdef PSX_COSIM
     (void)cpu; (void)check_pc;
@@ -743,6 +829,11 @@ void psx_idle_note_check(CPUState *cpu, uint32_t check_pc) {
     if (g_idle_note_suppress) return;
     if (!idle_skip_on()) {
         if (s_idle_audited_only && *s_track) *s_track = 0;
+        return;
+    }
+    if (s_poll_site_count && idle_poll_listed(check_pc)) {
+        if (!psx_get_in_exception() && !g_psx_call_bail && !g_precise_mode && g_ls_mode == 0)
+            idle_poll_note(cpu, check_pc);
         return;
     }
     /* Build-declared waits do not train ordinary loops or track every store
@@ -944,6 +1035,7 @@ void psx_cycles_resync_after_restore(CPUState *cpu) {
     s_idle_edges = 0;
     idle_reset_progress();
     if (s_idle_audited_only) *s_track = 0;
+    idle_poll_reset();
     s_idle_last_cycle = psx_cycle_count;
     /* GTE/muldiv completion deadlines and load-absorb give-back are host-only
      * absolute cycle stamps (not in BS_SEC_CPU). After a warm load they still

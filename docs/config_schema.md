@@ -675,6 +675,40 @@ Evidence (R4, OpenBIOS, M4 release build with debug tools, `frame_fingerprint`, 
 The other psxrecomp titles have no disc in this test setup, so they keep the
 key off until they are run the same way.
 
+### `idle_skip_poll_sites` and `idle_skip_audited_only`
+
+```toml
+[runtime]
+idle_skip = true
+idle_skip_audited_only = true
+idle_skip_poll_sites = ["0x80048180"]
+```
+
+Some games pace their frames with a loop of their own around a library call,
+`do n = VSync(-1); while (n < target);`. Each pass spans several block edges,
+reads GPUSTAT and the HBlank counter and stores to its stack frame, so neither
+stage above accepts it. `idle_skip_poll_sites` (at most 16, with `idle_skip`,
+off under netplay) lists the block-edge PC at the head of such a loop.
+
+The runtime skips only while the pass just run equals the one before it: every
+register, the number of stores and MMIO accesses, and the length in cycles,
+which must first have repeated four times. A skip is a whole number of passes
+and ends on the listed PC strictly before the next device event and before the
+HBlank counter steps. What the skipped passes would have stored is what the
+last pass stored.
+
+**The audit the runtime cannot make.** List a site only if
+
+- nothing but an interrupt handler can change what ends the loop,
+- its device reads have no side effect (GPUSTAT, a timer's counter; not a FIFO,
+  not the mode of a timer),
+- it reads no counter other than Timer 1 on the HBlank clock,
+- its stores write the same values in every such pass.
+
+`idle_skip_audited_only = true` limits all idle skipping to the listed sites.
+Ordinary loops are then neither watched nor skipped, which also keeps the
+detector's own cost out of active play.
+
 ### `turbo_loads` / `offer_turbo_loads` — deprecated and ignored
 
 **Do not use these keys.** Load acceleration is owned by the Mods catalog:

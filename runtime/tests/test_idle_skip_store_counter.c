@@ -40,12 +40,13 @@ static uint32_t s_event_at = 0;   /* absolute cycle of the next device event */
 void sio_advance(uint32_t c) { (void)c; }
 void cdrom_advance(uint32_t c) { (void)c; }
 void dma_advance(uint32_t c) { (void)c; }
-void timers_advance(uint32_t c) { (void)c; }
+/* Distances count from the devices' last service, as in the real device files. */
+static uint64_t s_serviced = 0;
+void timers_advance(uint32_t c) { s_serviced += c; }
 void interrupts_advance_cycles(uint32_t c) { (void)c; }
 void interrupts_service_scheduled_events(void) {}
 uint32_t interrupts_cycles_to_vblank(void) {
-    uint64_t now = psx_get_cycle_count();
-    return now >= s_event_at ? 1u : (uint32_t)(s_event_at - now);
+    return s_serviced >= s_event_at ? 1u : (uint32_t)(s_event_at - s_serviced);
 }
 uint32_t timers_cycles_to_irq(uint32_t m) { (void)m; return UINT32_MAX; }
 uint32_t cdrom_cycles_to_irq(uint32_t m) { (void)m; return UINT32_MAX; }
@@ -95,6 +96,7 @@ static uint64_t run(int ext, int quirks, int passes, uint32_t start_counter) {
     cpu.gpr[2] = 1u;           /* slt result at the edges: still waiting */
     cpu.gpr[29] = 0x801FFF00u;
     psx_cycles_resync_after_restore(NULL);
+    s_serviced = psx_get_cycle_count();
     s_start = psx_get_cycle_count();
     s_event_at = (uint32_t)s_start + 200000u;
     s_after_first_skip = 0;
@@ -121,7 +123,75 @@ static uint64_t run(int ext, int quirks, int passes, uint32_t start_counter) {
     return g_idle_skip_count;
 }
 
+/* [runtime] idle_skip_poll_sites: a frame-pacing loop that asks for the VBlank
+ * count through a library call -- several inner edges, dead stack stores and
+ * device reads in every pass, none of which can end the loop. `irq_pass`: an
+ * interrupt lands inside that pass (it takes longer), so the count it read may
+ * be stale and the edge after it must not skip. */
+#define POLL 0x80048180u
+static uint64_t s_skip_from, s_skip_to;
+static uint64_t s_tick_at;            /* the readable counter steps here */
+static uint32_t poll_limit(void) {
+    return s_tick_at > s_serviced ? (uint32_t)(s_tick_at - s_serviced) : UINT32_MAX;
+}
+enum { P_WOBBLE = 1, P_REG = 2, P_STORES = 4, P_TICK = 8 };
+static uint64_t run_poll(int passes, int irq_pass, int quirks, int *first_skip) {
+    static CPUState cpu;
+    memset(&cpu, 0, sizeof cpu);
+    psx_cycles_resync_after_restore(NULL);
+    s_serviced = psx_get_cycle_count();
+    s_event_at = (uint32_t)psx_get_cycle_count() + 200000u;
+    g_idle_skip_enabled = 1;
+    g_idle_skip_count = 0;
+    *first_skip = -1;
+    s_tick_at = (quirks & P_TICK) ? psx_get_cycle_count() + 5050u : 0u;
+    for (int i = 0; i < passes && psx_get_cycle_count() < s_event_at; i++) {
+        const uint64_t before = psx_get_cycle_count();
+        psx_idle_note_check(&cpu, POLL);
+        if (g_idle_skip_count && *first_skip < 0) {
+            *first_skip = i; s_skip_from = before; s_skip_to = psx_get_cycle_count();
+        }
+        psx_advance_cycles(40);
+        guest_store(0x801FFF20u, 7u);
+        if ((quirks & P_STORES) && (i & 1)) guest_store(0x801FFF24u, 7u);
+        g_mmio_access_count += 3;
+        psx_devices_service_to_now();        /* as every device read does */
+        if (quirks & P_REG) cpu.gpr[3] = (uint32_t)i;
+        psx_idle_note_check(&cpu, POLL + 0x90DCu);
+        psx_advance_cycles(60u + (i == irq_pass ? 700u : 0u) + ((quirks & P_WOBBLE) ? (uint32_t)(i % 2) * 7u : 0u));
+    }
+    return g_idle_skip_count;
+}
+
 int main(void) {
+    {
+        int first;
+        const uint32_t poll[] = {POLL};
+        check(run_poll(64, -1, 0, &first) == 0, "poll loop, no site listed: no skip");
+        psx_idle_skip_set_poll_sites(poll, 1);
+        check(run_poll(64, -1, 0, &first) == 0, "poll loop without the counter's distance: no skip");
+        psx_idle_skip_set_poll_limit(poll_limit);
+        check(run_poll(64, -1, 0, &first) > 0, "poll loop at a listed site: passes are skipped");
+        check(s_skip_to < s_event_at && s_event_at - s_skip_to <= 100u,
+              "poll loop: the skip ends in the last pass before the device event");
+        check((s_skip_to - s_skip_from) % 100u == 0, "poll loop: whole passes are skipped");
+        const int usual = first;
+        run_poll(64, usual - 1, 0, &first);
+        check(first > usual, "poll loop: no skip right after a pass an interrupt landed in");
+        check(run_poll(64, -1, P_WOBBLE, &first) == 0, "poll loop without a steady length: no skip");
+        check(run_poll(64, -1, P_REG, &first) == 0, "poll loop with a register that moves on: no skip");
+        check(run_poll(64, -1, P_STORES, &first) == 0, "poll loop with an uneven number of stores: no skip");
+        check(run_poll(64, -1, P_TICK, &first) > 1 && s_skip_to < s_tick_at && s_tick_at - s_skip_to <= 100u,
+              "poll loop: no skip across a step of the counter it reads, and it goes on behind it");
+        psx_idle_skip_set_audited_only(1);
+        check(run_poll(64, -1, 0, &first) > 0, "poll loop under the audited-only policy: still skipped");
+        psx_idle_skip_set_audited_only(0);
+        g_ls_mode = 1;
+        check(run_poll(64, -1, 0, &first) == 0, "poll loop in lockstep execution: no skip");
+        g_ls_mode = 0;
+        psx_idle_skip_set_poll_sites(NULL, 0);
+        psx_idle_skip_set_poll_limit(NULL);
+    }
     psx_idle_skip_set_host_writer(host_write);
     psx_idle_skip_set_store_tracker(&g_psx_track_last_store, &g_guest_last_store_addr,
                                     &g_guest_last_store_val);

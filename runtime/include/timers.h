@@ -29,6 +29,10 @@ void timers_advance(uint32_t cycles);
  * DELIVERABLE IRQ (unmasked in i_mask + mode-armed). UINT32_MAX if none. */
 uint32_t timers_cycles_to_irq(uint32_t i_mask);
 
+/* Guest CPU cycles until Timer 1 counts the next scanline; 0 while it does not
+ * run on the HBlank clock. */
+uint32_t timers_cycles_to_hblank_step(void);
+
 /* Legacy coarse tick used by interpreter/oracle builds. */
 void timers_tick(int cycles);
 

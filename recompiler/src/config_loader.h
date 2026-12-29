@@ -402,6 +402,11 @@ struct RuntimeConfig {
     // the detector anchors on) where the store-counter extension may skip.
     // Unlisted sites are never skipped; an empty list disables the extension.
     std::vector<uint32_t> idle_skip_store_counter_sites;
+    // idle_skip_poll_sites: audited loops that ask for the VBlank count
+    // through a library call; only an interrupt handler can end them.
+    std::vector<uint32_t> idle_skip_poll_sites;
+    // idle_skip_audited_only: skip at the listed sites and nowhere else.
+    bool                  idle_skip_audited_only = false;
 
     // overlay_autocompile_cmd: variant-capture automation (step 2.8). A
     // shell command (run via cmd.exe /C, cwd = project root) that compiles

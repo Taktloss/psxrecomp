@@ -276,6 +276,12 @@ extern int      g_idle_skip_ext;
 /* [runtime] idle_skip_store_counter_sites: the audited anchor PCs where the
  * store-counter extension may skip (at most 16). Unlisted sites never are. */
 void psx_idle_skip_set_store_counter_sites(const uint32_t *pcs, int n);
+/* [runtime] idle_skip_poll_sites: audited frame-pacing loops (at most 16)
+ * whose exit only an interrupt handler can bring about; see psx_cycles.c. */
+void psx_idle_skip_set_poll_sites(const uint32_t *pcs, int n);
+/* Cycles from the devices' last service to the next step of the HBlank counter,
+ * the only counter such a loop may read (timers_cycles_to_hblank_step). No poll site skips without it. */
+void psx_idle_skip_set_poll_limit(uint32_t (*cycles_to_step)(void));
 /* The host write that lowers a skipped loop counter (psx_host_write_word);
  * the store-counter extension stays off until one is installed. */
 void psx_idle_skip_set_host_writer(void (*w)(uint32_t addr, uint32_t val));
