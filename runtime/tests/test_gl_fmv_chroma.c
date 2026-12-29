@@ -44,6 +44,7 @@ static uint8_t *s_cap; static int s_cap_w, s_cap_h, s_cap_n;
 static void cap_hook(int gen) {
     (void)gen;
     SDL_GL_GetDrawableSize(s_win, &s_cap_w, &s_cap_h);
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);   /* the window, whatever the present drew into */
     free(s_cap);
     s_cap = (uint8_t *)malloc((size_t)s_cap_w * s_cap_h * 3);
     glReadBuffer(GL_BACK);
@@ -79,6 +80,14 @@ static uint8_t *present(int d24) {
     uint8_t *c = (uint8_t *)malloc((size_t)s_cap_w * s_cap_h * 3);
     memcpy(c, s_cap, (size_t)s_cap_w * s_cap_h * 3);
     return c;
+}
+/* The OpenGL ES build leaves the render surface bound after a batch
+ * (hr_end), so every present that draws into the window has to select it. */
+static void leave_surface_bound(void) {
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+    glDisable(GL_SCISSOR_TEST);
+    glClearColor(1.f, 0.f, 1.f, 1.f); glClear(GL_COLOR_BUFFER_BIT);   /* what an old picture would be */
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_hr_fbo);
 }
 static double luma(const uint8_t *p) { return 0.299 * p[0] + 0.587 * p[1] + 0.114 * p[2]; }
 static double cb(const uint8_t *p) { return -0.168736 * p[0] - 0.331264 * p[1] + 0.5 * p[2]; }
@@ -173,6 +182,18 @@ int main(void) {
     frame_src();
     uint8_t *off2 = present(1);
     check(memcmp(off, off2, bytes) == 0, "off again is byte-identical");
+    leave_surface_bound();
+    uint8_t *bound = present(1);
+    check(memcmp(off, bound, bytes) == 0, "a movie frame reaches the window with the surface bound");
+    leave_surface_bound();
+    check(gl_renderer_present_hold_last() == 1, "hold-last presents");
+    const uint8_t *mid = s_cap + ((size_t)(s_cap_h / 2) * s_cap_w + s_cap_w / 4) * 3;
+    check(!(mid[0] == 255 && mid[1] == 0 && mid[2] == 255), "hold-last reaches the window with the surface bound");
+    leave_surface_bound();
+    gl_renderer_present_blank();
+    mid = s_cap + ((size_t)(s_cap_h / 2) * s_cap_w + s_cap_w / 4) * 3;
+    check(mid[0] == 0 && mid[1] == 0 && mid[2] == 0, "a blank frame reaches the window with the surface bound");
+    free(bound);
     free(off); free(not24); free(on); free(off2);
     check(glGetError() == GL_NO_ERROR, "GL errors");
     printf("checks=%d failures=%d\n", checks, failures);

@@ -7289,6 +7289,7 @@ void gl_renderer_present(const uint32_t *pixels, int src_w, int src_h, int linea
                          uint32_t decode_serial) {
     GL_RT_SYNC("present");
     if (!s_ctx) return;
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);   /* hr_end may have left the surface bound */
     if (s_present_d24) {
         FmvHdImage hd;
         const FmvHdTimeline timeline = { guest_cycle, guest_frame, guest_epoch,
@@ -7398,6 +7399,7 @@ void gl_renderer_present(const uint32_t *pixels, int src_w, int src_h, int linea
 void gl_renderer_present_blank(void) {
     GL_RT_SYNC("present_blank");
     if (!s_ctx) return;
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);   /* hr_end may have left the surface bound */
     interp_reset_history();
     int ww = 0, wh = 0; SDL_GL_GetDrawableSize(s_win, &ww, &wh);
     glDisable(GL_SCISSOR_TEST);
@@ -11147,6 +11149,7 @@ int gl_renderer_present_hold_last(void) {
     SDL_GL_GetDrawableSize(s_win, &ww, &wh);
     if (ww < 1 || wh < 1)
         return 0;
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);   /* hr_end may have left the surface bound */
     glDisable(GL_SCISSOR_TEST);
     glViewport(0, 0, ww, wh);
     glClearColor(0.f, 0.f, 0.f, 1.f);
