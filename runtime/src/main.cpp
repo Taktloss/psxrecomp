@@ -2403,8 +2403,15 @@ static void update_adaptive_widescreen() {
  * runtime requirements immediately before every GL window, because launcher
  * teardown resets them and macOS otherwise supplies a legacy 2.1 context. */
 static void configure_core_gl_context_attributes() {
+#if defined(__ANDROID__)
+    /* 3.0 is the floor of the renderer's ES layer; drivers answer with the
+     * newest 3.x they have. */
+    SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_ES);
+    int major = 3, minor = 0;
+#else
     SDL_GL_SetAttribute(SDL_GL_CONTEXT_PROFILE_MASK, SDL_GL_CONTEXT_PROFILE_CORE);
     int major = 3, minor = 3;
+#endif
 #if defined(PSX_OPENXR)
     /* Opt-in headset context (docs/OPENXR_RENDERING.md). Ordinary GL launches
      * keep the historic 3.3. The environment variable is PSX_OPENXR_ENABLE;
@@ -5814,6 +5821,12 @@ static void open_player(PlayerInput& p, int self_slot) {
     const int joysticks = SDL_NumJoysticks();
     for (int i = 0; i < joysticks; i++) {
         if (!SDL_IsGameController(i)) continue;
+#if defined(__ANDROID__)
+        {   /* the system's own injection device, never a real pad */
+            const char* name = SDL_GetJoystickNameForID(SDL_JoystickGetDeviceInstanceID(i));
+            if (name && std::strcmp(name, "virtual_input_device") == 0) continue;
+        }
+#endif
         SDL_JoystickGUID g = SDL_JoystickGetDeviceGUID(i);
         char buf[40] = {0};
         SDL_JoystickGetGUIDString(g, buf, sizeof(buf));
@@ -17722,7 +17735,33 @@ static void netplay_fold_content_tag(char fp[65], uint32_t tag_value) {
     }
 }
 
+#if defined(__ANDROID__)
+/* An app has no command line and no useful working directory: both come from
+ * its internal folder. args.txt holds one argument per line; run.log takes
+ * what would go to the terminal. */
+static void android_prepare(int& argc, char**& argv) {
+    static std::vector<std::string> args;
+    static std::vector<char*> pointers;
+    const char* dir = SDL_GetAndroidInternalStoragePath();
+    if (!dir || chdir(dir) != 0) return;
+    (void)std::freopen("run.log", "w", stdout);
+    (void)std::freopen("run.log", "a", stderr);
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    args.push_back(std::string(dir) + "/main");   /* exe-relative files live here */
+    std::ifstream file("args.txt");
+    for (std::string line; std::getline(file, line);)
+        if (!line.empty()) args.push_back(line);
+    for (auto& a : args) pointers.push_back(a.data());
+    argc = (int)pointers.size();
+    pointers.push_back(nullptr);
+    argv = pointers.data();
+}
+#endif
+
 int main(int argc, char** argv) {
+#if defined(__ANDROID__)
+    android_prepare(argc, argv);
+#endif
     g_main_argc = argc;
     g_main_argv = argv;
     const int regional_result = PSXRecompV4::regional::startup(argc, argv);

@@ -287,8 +287,13 @@ if(_psx_sdl_backend STREQUAL "SDL3")
         # The fetched dependency is private to this build, so link it directly
         # instead of producing an SDL3 DLL that would need platform-specific
         # staging beside every generated game executable.
-        set(SDL_SHARED OFF CACHE BOOL "Build SDL3 shared library" FORCE)
-        set(SDL_STATIC ON CACHE BOOL "Build SDL3 static library" FORCE)
+        if(ANDROID)   # SDLActivity loads libSDL3.so by name
+            set(SDL_SHARED ON CACHE BOOL "Build SDL3 shared library" FORCE)
+            set(SDL_STATIC OFF CACHE BOOL "Build SDL3 static library" FORCE)
+        else()
+            set(SDL_SHARED OFF CACHE BOOL "Build SDL3 shared library" FORCE)
+            set(SDL_STATIC ON CACHE BOOL "Build SDL3 static library" FORCE)
+        endif()
         set(SDL_TEST_LIBRARY OFF CACHE BOOL "Build SDL3 test library" FORCE)
         set(SDL_TESTS OFF CACHE BOOL "Build SDL3 tests" FORCE)
         set(SDL_EXAMPLES OFF CACHE BOOL "Build SDL3 examples" FORCE)
@@ -1712,12 +1717,23 @@ function(psxrecomp_add_runtime_target target)
         set(mode_source ${PSXRECOMP_ROOT}/runtime/src/stub_interpreter.c)
     endif()
 
-    add_executable(${target}
-        ${PSXRECOMP_RUNTIME_SOURCES}
-        ${mode_source}
-        ${generated_sources}
-        ${PSXRT_EXTRAS_SOURCES}
-    )
+    if(ANDROID)
+        # SDLActivity loads libmain.so and calls SDL_main in it.
+        add_library(${target} SHARED
+            ${PSXRECOMP_RUNTIME_SOURCES}
+            ${mode_source}
+            ${generated_sources}
+            ${PSXRT_EXTRAS_SOURCES}
+        )
+        target_link_libraries(${target} PRIVATE log android GLESv3 EGL)
+    else()
+        add_executable(${target}
+            ${PSXRECOMP_RUNTIME_SOURCES}
+            ${mode_source}
+            ${generated_sources}
+            ${PSXRT_EXTRAS_SOURCES}
+        )
+    endif()
     target_link_libraries(${target} PRIVATE chdr-static psx_texture_image_decode)
     if(PSX_MEMORY_CARD_MANAGER)
         target_compile_definitions(${target} PRIVATE PSX_MEMORY_CARD_MANAGER=1)
@@ -1840,6 +1856,9 @@ function(psxrecomp_add_runtime_target target)
         set(_psxrt_overlay_flavor 2)
     else()
         set(_psxrt_overlay_flavor 0)
+    endif()
+    if(ANDROID)
+        set(_psxrt_exe_name main)   # the name SDLActivity asks for
     endif()
     set_target_properties(${target} PROPERTIES OUTPUT_NAME "${_psxrt_exe_name}")
 
@@ -2425,6 +2444,16 @@ function(psxrecomp_add_runtime_target target)
     else()
         if(CMAKE_DL_LIBS)
             target_link_libraries(${target} PRIVATE ${CMAKE_DL_LIBS})
+        endif()
+        if(ANDROID)
+            # The NDK has OpenGL ES only. FindOpenGL, which recomp-ui asks too,
+            # takes it when told where it is.
+            find_library(PSX_GLES_LIBRARY GLESv3 REQUIRED)
+            find_library(PSX_EGL_LIBRARY EGL REQUIRED)
+            find_path(PSX_GLES_INCLUDE_DIR GLES3/gl32.h REQUIRED)
+            set(OPENGL_opengl_LIBRARY "${PSX_GLES_LIBRARY}" CACHE FILEPATH "" FORCE)
+            set(OPENGL_glx_LIBRARY "${PSX_EGL_LIBRARY}" CACHE FILEPATH "" FORCE)
+            set(OPENGL_INCLUDE_DIR "${PSX_GLES_INCLUDE_DIR}" CACHE PATH "" FORCE)
         endif()
         # GL for gpu_gl_renderer.c. Do NOT hardcode OpenGL::GL: FindOpenGL
         # reports OpenGL as found on a GLVND host that has libOpenGL.so but no

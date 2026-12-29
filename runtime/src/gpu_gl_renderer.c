@@ -105,7 +105,13 @@
 #include "host_deadline.h"
 
 #include "psx_sdl.h"
-#if defined(PSX_SDL3)
+#if defined(__ANDROID__)
+/* Android: OpenGL ES 3.x. Desktop-only entry points and enums are mapped below. */
+#define PSX_GLES 1
+#include <GLES3/gl32.h>
+#include <GLES2/gl2ext.h>
+#include <EGL/egl.h>
+#elif defined(PSX_SDL3)
 #include <SDL3/SDL_opengl.h>
 #else
 #include <SDL_opengl.h>
@@ -172,6 +178,167 @@ static float     s_fg_stretch_last = 0.0f;
 #endif
 /* Scratch tile edge (hr px) for the tiled stencil rebuild at S > 1. */
 #define GL_SCRATCH_TILE 2048
+
+#if defined(PSX_GLES)
+/* ======================= OpenGL ES 3.x compatibility =======================
+ * The renderer was written against desktop GL 3.3 core. On Android the
+ * following differ and are bridged here, not in the call sites:
+ *  - desktop-only enums (BGRA is an extension in ES, FRAMEBUFFER_SRGB, ...)
+ *  - glClearDepth, glGetTexImage, glMapBuffer do not exist
+ *  - glReadPixels accepts only RGBA/UNSIGNED_BYTE (or the implementation
+ *    format) and RGBA_INTEGER/UNSIGNED_INT for integer targets, so BGRA,
+ *    RGB and the R16UI VRAM readback are converted on the CPU
+ *  - glTexImage2D/SubImage2D with GL_BGRA are swizzled on the CPU
+ *  - shaders are rewritten from "#version 330" to ESSL 3.00 in compile_shader.
+ * Dual-source blending needs EXT_blend_func_extended. */
+#ifndef GL_FRAMEBUFFER_SRGB
+#define GL_FRAMEBUFFER_SRGB 0x8DB9
+#endif
+#ifndef GL_BACK_LEFT
+#define GL_BACK_LEFT GL_BACK
+#endif
+#ifndef GL_TIMESTAMP
+#define GL_TIMESTAMP 0x8E28
+#endif
+#ifndef GL_TIME_ELAPSED
+#define GL_TIME_ELAPSED 0x88BF
+#endif
+#ifndef GL_QUERY_RESULT
+#define GL_QUERY_RESULT 0x8866
+#endif
+#ifndef GL_QUERY_RESULT_AVAILABLE
+#define GL_QUERY_RESULT_AVAILABLE 0x8867
+#endif
+#define glClearDepth(d) glClearDepthf((GLfloat)(d))
+static void psx_es_pack_state(GLint *rowlen, GLint *align) {
+    glGetIntegerv(GL_PACK_ROW_LENGTH, rowlen);
+    glGetIntegerv(GL_PACK_ALIGNMENT, align);
+}
+static void psx_es_glReadPixels(GLint x, GLint y, GLsizei w, GLsizei h,
+                                GLenum fmt, GLenum type, void *px) {
+    GLint pb = 0; glGetIntegerv(GL_PIXEL_PACK_BUFFER_BINDING, &pb);
+    const int is_r16 = (fmt == 0x8D94 /* RED_INTEGER */ && type == GL_UNSIGNED_SHORT);
+    const int is_bgra = (fmt == 0x80E1);
+    const int is_rgb8 = (fmt == GL_RGB && type == GL_UNSIGNED_BYTE);
+    if (pb || w <= 0 || h <= 0 || (!is_r16 && !is_bgra && !is_rgb8)) {
+        /* Pack buffer (offset, not a pointer) or a combination ES accepts. */
+        if (is_bgra) fmt = GL_RGBA;
+        glReadPixels(x, y, w, h, fmt, type, px);
+        return;
+    }
+    GLint rowlen, align; psx_es_pack_state(&rowlen, &align);
+    glPixelStorei(GL_PACK_ROW_LENGTH, 0);
+    glPixelStorei(GL_PACK_ALIGNMENT, 1);
+    const size_t n = (size_t)w * (size_t)h;
+    const size_t dst_px = rowlen > 0 ? (size_t)rowlen : (size_t)w;
+    if (is_r16) {
+        uint32_t *tmp = (uint32_t *)malloc(n * 16);
+        if (tmp) {
+            glReadPixels(x, y, w, h, GL_RGBA_INTEGER, GL_UNSIGNED_INT, tmp);
+            size_t stride = (dst_px * 2 + (size_t)align - 1) / (size_t)align * (size_t)align;
+            for (GLsizei r = 0; r < h; r++) {
+                uint16_t *d = (uint16_t *)((uint8_t *)px + (size_t)r * stride);
+                const uint32_t *sp = tmp + (size_t)r * (size_t)w * 4;
+                for (GLsizei c = 0; c < w; c++) d[c] = (uint16_t)sp[(size_t)c * 4];
+            }
+            free(tmp);
+        }
+    } else {
+        uint8_t *tmp = (uint8_t *)malloc(n * 4);
+        if (tmp) {
+            glReadPixels(x, y, w, h, GL_RGBA, GL_UNSIGNED_BYTE, tmp);
+            const size_t bpp = is_bgra ? 4 : 3;
+            size_t stride = (dst_px * bpp + (size_t)align - 1) / (size_t)align * (size_t)align;
+            for (GLsizei r = 0; r < h; r++) {
+                uint8_t *d = (uint8_t *)px + (size_t)r * stride;
+                const uint8_t *sp = tmp + (size_t)r * (size_t)w * 4;
+                if (is_bgra) for (GLsizei c = 0; c < w; c++) {
+                    d[c*4+0] = sp[c*4+2]; d[c*4+1] = sp[c*4+1]; d[c*4+2] = sp[c*4+0]; d[c*4+3] = sp[c*4+3];
+                } else for (GLsizei c = 0; c < w; c++) {
+                    d[c*3+0] = sp[c*4+0]; d[c*3+1] = sp[c*4+1]; d[c*3+2] = sp[c*4+2];
+                }
+            }
+            free(tmp);
+        }
+    }
+    glPixelStorei(GL_PACK_ROW_LENGTH, rowlen);
+    glPixelStorei(GL_PACK_ALIGNMENT, align);
+}
+static void psx_es_glGetTexImage(GLenum target, GLint level, GLenum fmt, GLenum type, void *px) {
+    /* Read the currently bound 2D texture back through a temporary FBO. */
+    GLint tex = 0, w = 0, h = 0, oldfb = 0;
+    glGetIntegerv(GL_TEXTURE_BINDING_2D, &tex);
+    glGetTexLevelParameteriv(target, level, GL_TEXTURE_WIDTH, &w);
+    glGetTexLevelParameteriv(target, level, GL_TEXTURE_HEIGHT, &h);
+    glGetIntegerv(GL_READ_FRAMEBUFFER_BINDING, &oldfb);
+    GLuint fbo = 0; glGenFramebuffers(1, &fbo);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, fbo);
+    glFramebufferTexture2D(GL_READ_FRAMEBUFFER, GL_COLOR_ATTACHMENT0, target, (GLuint)tex, level);
+    if (w > 0 && h > 0) psx_es_glReadPixels(0, 0, w, h, fmt, type, px);
+    glBindFramebuffer(GL_READ_FRAMEBUFFER, (GLuint)oldfb);
+    glDeleteFramebuffers(1, &fbo);
+}
+static uint8_t *psx_es_bgra_to_rgba(const void *src, size_t n) {
+    uint8_t *t = (uint8_t *)malloc(n * 4);
+    if (!t) return NULL;
+    const uint8_t *s = (const uint8_t *)src;
+    for (size_t i = 0; i < n; i++) { t[i*4+0] = s[i*4+2]; t[i*4+1] = s[i*4+1]; t[i*4+2] = s[i*4+0]; t[i*4+3] = s[i*4+3]; }
+    return t;
+}
+static void psx_es_glTexImage2D(GLenum target, GLint level, GLint ifmt, GLsizei w, GLsizei h,
+                                GLint border, GLenum fmt, GLenum type, const void *px) {
+    GLint ub = 0; glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &ub);
+    if (fmt == 0x80E1) {
+        uint8_t *t = (!ub && px) ? psx_es_bgra_to_rgba(px, (size_t)w * (size_t)h) : NULL;
+        glTexImage2D(target, level, GL_RGBA8, w, h, border, GL_RGBA, type, t ? (const void *)t : px);
+        free(t); return;
+    }
+    glTexImage2D(target, level, ifmt, w, h, border, fmt, type, px);
+}
+static void psx_es_glTexSubImage2D(GLenum target, GLint level, GLint xo, GLint yo, GLsizei w, GLsizei h,
+                                   GLenum fmt, GLenum type, const void *px) {
+    GLint ub = 0; glGetIntegerv(GL_PIXEL_UNPACK_BUFFER_BINDING, &ub);
+    if (fmt == 0x80E1) {
+        uint8_t *t = (!ub && px) ? psx_es_bgra_to_rgba(px, (size_t)w * (size_t)h) : NULL;
+        glTexSubImage2D(target, level, xo, yo, w, h, GL_RGBA, type, t ? (const void *)t : px);
+        free(t); return;
+    }
+    glTexSubImage2D(target, level, xo, yo, w, h, fmt, type, px);
+}
+#define glReadPixels      psx_es_glReadPixels
+#define glGetTexImage     psx_es_glGetTexImage
+#define glTexImage2D      psx_es_glTexImage2D
+#define glTexSubImage2D   psx_es_glTexSubImage2D
+/* glMapBuffer replacement for the presented-image ring (pack buffers). */
+static void *APIENTRY psx_es_map_buffer(GLenum target, GLenum access) {
+    (void)access;
+    GLint size = 0; glGetBufferParameteriv(target, GL_BUFFER_SIZE, &size);
+    return glMapBufferRange(target, 0, size, GL_MAP_READ_BIT);
+}
+/* eglGetProcAddress by name, falling back to the EXT spelling (queries, dual-source). */
+static void *psx_es_proc(const char *name) {
+    void *f = (void *)SDL_GL_GetProcAddress(name);
+    if (f) return f;
+    char buf[96]; size_t n = strlen(name);
+    if (n + 4 >= sizeof buf) return NULL;
+    memcpy(buf, name, n); memcpy(buf + n, "EXT", 4);
+    return (void *)SDL_GL_GetProcAddress(buf);
+}
+static int psx_es_has_dual(void) {
+    static int has = -1;
+    if (has < 0) {
+        const char *ext = (const char *)glGetString(GL_EXTENSIONS);
+        has = ext && strstr(ext, "GL_EXT_blend_func_extended") ? 1 : 0;
+        if (!has)
+            fprintf(stdout, "psxrecomp: this driver has no EXT_blend_func_extended; "
+                            "semi-transparent textures are drawn one by one\n");
+    }
+    return has;
+}
+#define PSX_GL_PROC(n) psx_es_proc(n)
+#else
+#define PSX_GL_PROC(n) ((void *)SDL_GL_GetProcAddress(n))
+#endif /* PSX_GLES */
 
 /* ---- Loaded modern-GL entry points ------------------------------------- */
 typedef GLuint (APIENTRY *PFN_glCreateShader)(GLenum);
@@ -340,7 +507,7 @@ static void APIENTRY gl_bind_fb_redirect(GLenum target, GLuint fb) {
 
 static int load_modern_gl(void) {
     int ok = 1;
-#define LOAD(p, n) do { p = (void *)SDL_GL_GetProcAddress(n); if (!p) ok = 0; } while (0)
+#define LOAD(p, n) do { p = PSX_GL_PROC(n); if (!p) ok = 0; } while (0)
     LOAD(p_glCreateShader, "glCreateShader");   LOAD(p_glShaderSource, "glShaderSource");
     LOAD(p_glCompileShader, "glCompileShader"); LOAD(p_glGetShaderiv, "glGetShaderiv");
     LOAD(p_glGetShaderInfoLog, "glGetShaderInfoLog"); LOAD(p_glDeleteShader, "glDeleteShader");
@@ -363,7 +530,11 @@ static int load_modern_gl(void) {
     LOAD(p_glBindBuffer, "glBindBuffer");        LOAD(p_glBufferData, "glBufferData");
     LOAD(p_glVertexAttribPointer, "glVertexAttribPointer");
     LOAD(p_glEnableVertexAttribArray, "glEnableVertexAttribArray");
+#if defined(PSX_GLES)
+    p_glBindFragDataLocationIndexed = (PFN_glBindFragDataLocationIndexed)PSX_GL_PROC("glBindFragDataLocationIndexed");
+#else
     LOAD(p_glBindFragDataLocationIndexed, "glBindFragDataLocationIndexed");
+#endif
     LOAD(p_glGenFramebuffers, "glGenFramebuffers"); LOAD(p_glBindFramebuffer, "glBindFramebuffer");
     LOAD(p_glDeleteFramebuffers, "glDeleteFramebuffers");
     LOAD(p_glFramebufferTexture2D, "glFramebufferTexture2D");
@@ -376,17 +547,21 @@ static int load_modern_gl(void) {
     LOAD(p_glFramebufferRenderbuffer, "glFramebufferRenderbuffer");
     /* GPU timer queries — optional (frame_perf). Don't fail the renderer if
      * absent; gl_perf just stays disabled. */
-    p_glGenQueries          = (void *)SDL_GL_GetProcAddress("glGenQueries");
-    p_glDeleteQueries       = (void *)SDL_GL_GetProcAddress("glDeleteQueries");
-    p_glBeginQuery          = (void *)SDL_GL_GetProcAddress("glBeginQuery");
-    p_glEndQuery            = (void *)SDL_GL_GetProcAddress("glEndQuery");
-    p_glGetQueryObjectui64v = (void *)SDL_GL_GetProcAddress("glGetQueryObjectui64v");
-    p_glGetQueryObjectiv    = (void *)SDL_GL_GetProcAddress("glGetQueryObjectiv");
-    p_glQueryCounter        = (void *)SDL_GL_GetProcAddress("glQueryCounter");
+    p_glGenQueries          = PSX_GL_PROC("glGenQueries");
+    p_glDeleteQueries       = PSX_GL_PROC("glDeleteQueries");
+    p_glBeginQuery          = PSX_GL_PROC("glBeginQuery");
+    p_glEndQuery            = PSX_GL_PROC("glEndQuery");
+    p_glGetQueryObjectui64v = PSX_GL_PROC("glGetQueryObjectui64v");
+    p_glGetQueryObjectiv    = PSX_GL_PROC("glGetQueryObjectiv");
+    p_glQueryCounter        = PSX_GL_PROC("glQueryCounter");
     /* Optional (XR colour program cleanup only): never fails modern-GL init. */
     p_glDeleteProgram       = (void *)SDL_GL_GetProcAddress("glDeleteProgram");
     /* Optional: only the debug presented-image ring maps pack buffers. */
+#if defined(PSX_GLES)
+    p_glMapBuffer           = psx_es_map_buffer;
+#else
     p_glMapBuffer           = (void *)SDL_GL_GetProcAddress("glMapBuffer");
+#endif
     p_glUnmapBuffer         = (void *)SDL_GL_GetProcAddress("glUnmapBuffer");
     /* Optional: the present thread needs sync objects (GL 3.2). */
     p_glFenceSync           = (void *)SDL_GL_GetProcAddress("glFenceSync");
@@ -1938,9 +2113,17 @@ static const char *INTERP_FS =
     "vec3 psx_dither(vec3 c, vec2 npos, int eligible){\n" \
     "  if (u_dither == 0 || eligible == 0) return c;\n" \
     "  ivec2 p = (u_dither == 2 ? ivec2(gl_FragCoord.xy) : ivec2(floor(npos))) & 3;\n" \
+    "#ifdef GL_ES\n" \
+    "  /* the same matrix without a dynamically indexed array, which mobile drivers spill to memory */\n" \
+    "  vec4 row = p.y == 0 ? vec4(-4.0,0.0,-3.0,1.0) : p.y == 1 ? vec4(2.0,-2.0,3.0,-1.0)\n" \
+    "           : p.y == 2 ? vec4(-3.0,1.0,-4.0,0.0) : vec4(3.0,-1.0,2.0,-2.0);\n" \
+    "  float mv = p.x == 0 ? row.x : p.x == 1 ? row.y : p.x == 2 ? row.z : row.w;\n" \
+    "#else\n" \
     "  const float m[16] = float[16](-4.0,0.0,-3.0,1.0, 2.0,-2.0,3.0,-1.0,\n" \
     "                                -3.0,1.0,-4.0,0.0, 3.0,-1.0,2.0,-2.0);\n" \
-    "  vec3 k = clamp(floor((c * 255.0 + m[p.y * 4 + p.x]) / 8.0), 0.0, 31.0);\n" \
+    "  float mv = m[p.y * 4 + p.x];\n" \
+    "#endif\n" \
+    "  vec3 k = clamp(floor((c * 255.0 + mv) / 8.0), 0.0, 31.0);\n" \
     "  return u_accurate != 0 ? k * (8.0 / 255.0) : k / 31.0;   /* the surface's basis */\n" \
     "}\n"
 static const char *GEO_VS =
@@ -2469,10 +2652,113 @@ static const char *STENCIL_FS =
     "void main(){ vec4 c=texelFetch(u_src,ivec2(gl_FragCoord.xy)-u_off,0);\n"
     "  if(c.a<0.5) discard; frag=vec4(0.0); }\n";
 
+#if defined(PSX_GLES)
+/* "#version 330" -> ESSL 3.00: version line, default precisions, and the
+ * dual-source outputs get explicit locations/index (EXT_blend_func_extended). */
+static char *psx_es_translate_shader(const char *src) {
+    /* Without EXT_blend_func_extended the second output goes nowhere, and no batch gets the key that needs it. */
+    static const char hdr_dual[] =
+        "#version 300 es\n"
+        "#extension GL_EXT_blend_func_extended : require\n"
+        "precision highp float;\nprecision highp int;\n"
+        "precision highp sampler2D;\nprecision highp usampler2D;\nprecision highp isampler2D;\n";
+    static const char hdr_nodual[] =
+        "#version 300 es\n"
+        "precision highp float;\nprecision highp int;\n"
+        "precision highp sampler2D;\nprecision highp usampler2D;\nprecision highp isampler2D;\n";
+    const int no_dual = !psx_es_has_dual();
+    const char *hdr = no_dual ? hdr_nodual : hdr_dual;
+    const char *body = src;
+    const char *v = strstr(src, "#version 330");
+    if (v) { body = v + 12; if (!strncmp(body, " core", 5)) body += 5; }
+    const size_t blen = strlen(body);
+    char *work = (char *)malloc(blen * 3 + 2048);
+    if (!work) return NULL;
+    size_t w = 0;
+    /* ESSL 3.00 has no `noperspective`. Emulate screen-linear interpolation:
+     * the vertex shader exports value*gl_Position.w and w itself, the fragment
+     * shader divides the (perspective-correct) interpolants: sum(l*A*w/w)/sum(l*w/w)... = screen-linear A. */
+    char names[24][40], types[24][12]; int dirs[24]; int nv = 0; int is_vs = 0, is_fs = 0;
+    const char *p = body;
+    while (*p) {
+        const char *k = strstr(p, "noperspective");
+        if (!k) break;
+        /* only a declaration "noperspective in|out TYPE NAME;" */
+        const char *q = k + 13; while (*q == ' ') q++;
+        int dir = 0;
+        if (!strncmp(q, "out ", 4)) { dir = 1; q += 4; } else if (!strncmp(q, "in ", 3)) { dir = 2; q += 3; }
+        if (!dir) { memcpy(work + w, p, (size_t)(k + 13 - p)); w += (size_t)(k + 13 - p); p = k + 13; continue; }
+        while (*q == ' ') q++;
+        char ty[12], nm[40]; int a = 0, b = 0;
+        while (*q && *q != ' ' && a < 11) ty[a++] = *q++; ty[a] = 0;
+        while (*q == ' ') q++;
+        while (*q && *q != ';' && *q != ' ' && b < 39) nm[b++] = *q++; nm[b] = 0;
+        while (*q && *q != ';') q++;
+        if (*q == ';') q++;
+        memcpy(work + w, p, (size_t)(k - p)); w += (size_t)(k - p);
+        if (nv < 24) {
+            strcpy(names[nv], nm); strcpy(types[nv], ty); dirs[nv] = dir; nv++;
+            if (dir == 1) { is_vs = 1; w += (size_t)sprintf(work + w, "%s %s; out %s %s_np;", ty, nm, ty, nm); }
+            else          { is_fs = 1; w += (size_t)sprintf(work + w, "in %s %s_np; %s %s;", ty, nm, ty, nm); }
+        }
+        p = q;
+    }
+    size_t rest = strlen(p); memcpy(work + w, p, rest); w += rest; work[w] = 0;
+    char *out = (char *)malloc(w + 4096);
+    if (!out) { free(work); return NULL; }
+    strcpy(out, hdr);
+    if (nv) {
+        strcat(out, is_vs ? "out float psx_np_w;\n" : "in float psx_np_w;\n");
+        /* rename the user's main */
+        char *m = strstr(work, "void main(");
+        if (m) {
+            size_t pre = (size_t)(m - work);
+            strncat(out, work, pre);
+            strcat(out, "void psx_main(");
+            strcat(out, m + 10);
+        } else strcat(out, work);
+        strcat(out, "\nvoid main(){\n");
+        char line[160];
+        if (is_vs) {
+            strcat(out, "  psx_main(); float psx_k = gl_Position.w; psx_np_w = psx_k;\n");
+            for (int i = 0; i < nv; i++) if (dirs[i] == 1) { snprintf(line, sizeof line, "  %s_np = %s * psx_k;\n", names[i], names[i]); strcat(out, line); }
+        } else {
+            for (int i = 0; i < nv; i++) if (dirs[i] == 2) { snprintf(line, sizeof line, "  %s = %s_np / psx_np_w;\n", names[i], names[i]); strcat(out, line); }
+            strcat(out, "  psx_main();\n");
+        }
+        strcat(out, "}\n");
+        (void)is_fs;
+    } else strcat(out, work);
+    free(work);
+    /* explicit dual-source output locations */
+    const char *dual = strstr(out, "out vec4 frag; out vec4 blend_factor;");
+    if (dual) {
+        char *o2 = (char *)malloc(strlen(out) + 128);
+        if (o2) {
+            size_t pre = (size_t)(dual - out);
+            memcpy(o2, out, pre); o2[pre] = 0;
+            strcat(o2, no_dual ? "layout(location=0) out vec4 frag; layout(location=1) out vec4 blend_factor;"
+                               : "layout(location=0) out vec4 frag; layout(location=0, index=1) out vec4 blend_factor;");
+            strcat(o2, dual + strlen("out vec4 frag; out vec4 blend_factor;"));
+            free(out); out = o2;
+        }
+    }
+    return out;
+}
+#endif
 static GLuint compile_shader(GLenum type, const char *src) {
     GLuint s = p_glCreateShader(type);
+#if defined(PSX_GLES)
+    char *es_src = psx_es_translate_shader(src);
+    const char *use_src = es_src ? es_src : src;
+    p_glShaderSource(s, 1, &use_src, NULL);
+#else
     p_glShaderSource(s, 1, &src, NULL);
+#endif
     p_glCompileShader(s);
+#if defined(PSX_GLES)
+    free(es_src);
+#endif
     GLint ok = 0; p_glGetShaderiv(s, PSXGL_COMPILE_STATUS, &ok);
     if (!ok) { char log[1024]; log[0]=0; p_glGetShaderInfoLog(s, sizeof log, NULL, log);
         fprintf(stdout, "psxrecomp: GL shader compile failed: %s\n", log);
@@ -2484,10 +2770,14 @@ static GLuint build_program_ex(const char *vs, const char *fs, int dual_source) 
     if (!v || !f) return 0;
     GLuint p = p_glCreateProgram();
     p_glAttachShader(p, v); p_glAttachShader(p, f);
+#if !defined(PSX_GLES)
     if (dual_source) {
         p_glBindFragDataLocationIndexed(p, 0, 0, "frag");
         p_glBindFragDataLocationIndexed(p, 0, 1, "blend_factor");
     }
+#else
+    (void)dual_source;
+#endif
     p_glLinkProgram(p);
     p_glDeleteShader(v); p_glDeleteShader(f);
     GLint ok = 0; p_glGetProgramiv(p, PSXGL_LINK_STATUS, &ok);
@@ -2595,7 +2885,11 @@ static void hr_end(void) {
     glDisable(GL_SCISSOR_TEST);
     p_glBindVertexArray(0);
     p_glUseProgram(0);
+#if !defined(PSX_GLES)
     p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+#endif  /* Tile-based GPUs store and reload the whole surface at every switch of
+         * the render target; about 90 batches a frame would each do that. The
+         * surface stays bound there, and whoever needs the window binds it. */
 }
 
 /* PGXP depth state for one draw (G1.14). 0: no depth (the default GL state
@@ -5135,8 +5429,14 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
         /* Batch key and isolation come from the build's tier
          * (gl_batch_policy.h): LLE draws every semi prim alone; HLE keeps
          * painter-ordered opaque + modes 0/1/3 runs in one dual-source draw. */
-        const GlBatchClass batch_class = gl_batch_classify(semi, s_mask_check,
-            mod_texture_bank_batchable(s_selected_bank_tex != 0, s_mask_check, semi));
+#if defined(PSX_GLES)
+        const int dual = psx_es_has_dual();
+#else
+        const int dual = 1;
+#endif
+        const GlBatchClass batch_class = dual ? gl_batch_classify(semi, s_mask_check,
+            mod_texture_bank_batchable(s_selected_bank_tex != 0, s_mask_check, semi))
+            : (GlBatchClass){semi, semi >= 0};      /* never the dual-source key: alone, in two passes */
         const int batch_semi = batch_class.key;
         const int isolate = batch_class.isolate;
         const int tdmode = pgxp_tri_depth_mode(semi);
@@ -10433,6 +10733,9 @@ static void pt_end(void) {
 
 /* The swap: direct, or queued to the present thread. */
 static void gl_present_swap(void) {
+#if defined(PSX_GLES)
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);
+#endif
     if (!s_pt_on) { gl_window_swap(); return; }
     (void)pt_target_fbo();   /* a frame that never bound 0 still has its slot */
     void *ready = p_glFenceSync(PT_SYNC_GPU_COMMANDS_COMPLETE, 0);
@@ -10466,6 +10769,9 @@ static void gl_swap_now(int generated);
 static int  fg_keep_real(void);      /* frame generation */
 static void fg_note_swap(uint64_t ns);
 static void gl_swap_with_osd(void) {
+#if defined(PSX_GLES)
+    p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);   /* hr_end left the surface bound */
+#endif
     openxr_present_native(); /* Copy guest content before host-only overlays. */
     s_native_surface_pending=0; /* Hold-last/resim cannot reuse a native source. */
 #ifndef PSX_NO_DEBUG_TOOLS

@@ -5,6 +5,7 @@
 #include "psx_bios_known_images.h"
 
 #include <stdint.h>
+#include <limits.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -2351,7 +2352,7 @@ static int set_toolchain_latest_pointer(const char* cache_root,
     /* Already points at a usable pack (symlink or real dir with bin/). */
     if (pack_root_has_cmake_direct(latest)) {
 #if !defined(_WIN32)
-        char latest_res[1400], pack_res[1400];
+        char latest_res[PATH_MAX], pack_res[PATH_MAX];   /* realpath() asks for that much */
         if (realpath(latest, latest_res) && realpath(resolved_pack, pack_res) &&
             strcmp(latest_res, pack_res) == 0)
             return 1;
