@@ -5416,12 +5416,12 @@ static int tris_apart(const int *ax, const int *ay, const int *bx, const int *by
             const int64_t ex = ax[j] - ax[i], ey = ay[j] - ay[i];
             const int64_t in = ex * (ay[k] - ay[i]) - ey * (ax[k] - ax[i]);
             if (in == 0) return 1;                 /* no area: draws nothing */
-            int far = 1;
-            for (int n = 0; n < 3 && far; n++) {
+            int apart = 1;
+            for (int n = 0; n < 3 && apart; n++) {
                 const int64_t side = ex * (by[n] - ay[i]) - ey * (bx[n] - ax[i]);
-                far = in > 0 ? side <= 0 : side >= 0;
+                apart = in > 0 ? side <= 0 : side >= 0;
             }
-            if (far) return 1;
+            if (apart) return 1;
         }
         const int *t = ax; ax = bx; bx = t;
         t = ay; ay = by; by = t;
