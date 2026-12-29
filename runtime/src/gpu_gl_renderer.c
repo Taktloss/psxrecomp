@@ -4013,10 +4013,11 @@ static GLuint s_tb_hd_tex;
 
 /* A 4x pack of a whole race scene is several hundred textures and several hundred
  * MiB with mips; a cache smaller than one scene re-uploads (and re-mips) every
- * frame. Budget: PSX_HD_GL_CACHE_MIB (default 2048). Lookups go through a
- * direct-mapped hint table so a draw does not scan every slot. */
+ * frame. Budget: PSX_HD_GL_CACHE_MIB (default 2048), smaller levels included.
+ * Lookups go through a hash table with chains: a draw often asks for a texture
+ * that is not there yet, and that answer must not cost a scan of every slot. */
 #define HD_GL_CACHE_CAP 4096
-#define HD_GL_HINTS 8192
+#define HD_GL_BUCKETS 8192
 static size_t hd_gl_cache_budget(void) {
     static size_t budget;
     if (!budget) {
@@ -4036,37 +4037,39 @@ typedef struct HdGlTexture {
     size_t bytes;
     uint32_t width, height;
     int enlarged;
+    int16_t next;                           /* slot + 1 in the same bucket, 0 = none */
 } HdGlTexture;
 static HdGlTexture s_hd_gl_cache[HD_GL_CACHE_CAP];
 static size_t s_hd_gl_cache_bytes;
 static uint64_t s_hd_gl_cache_clock;
-static int16_t s_hd_gl_hint[HD_GL_HINTS];   /* slot + 1, 0 = none */
-static unsigned hd_gl_hint_of(uint64_t key, uint64_t generation) {
+static int16_t s_hd_gl_bucket[HD_GL_BUCKETS]; /* slot + 1, 0 = none */
+static int16_t* hd_gl_bucket_of(uint64_t key, uint64_t generation) {
     uint64_t h = (key ^ (generation * 0x9E3779B97F4A7C15ull)) * 0xD6E8FEB86659FD93ull;
-    return (unsigned)(h >> 51) & (HD_GL_HINTS - 1);
+    return &s_hd_gl_bucket[(unsigned)(h >> 51) & (HD_GL_BUCKETS - 1)];
 }
 static int hd_gl_find(uint64_t key, uint64_t generation) {
-    const unsigned h = hd_gl_hint_of(key, generation);
-    const int hinted = s_hd_gl_hint[h] - 1;
-    if (hinted >= 0 && s_hd_gl_cache[hinted].texture && s_hd_gl_cache[hinted].key == key &&
-        s_hd_gl_cache[hinted].generation == generation) return hinted;
-    for (int i = 0; i < HD_GL_CACHE_CAP; ++i) {
-        const HdGlTexture* texture = &s_hd_gl_cache[i];
-        if (texture->texture && texture->key == key && texture->generation == generation) {
-            s_hd_gl_hint[h] = (int16_t)(i + 1); return i;
-        }
-    }
+    for (int i = *hd_gl_bucket_of(key, generation) - 1; i >= 0; i = s_hd_gl_cache[i].next - 1)
+        if (s_hd_gl_cache[i].key == key && s_hd_gl_cache[i].generation == generation) return i;
     return -1;
 }
+/* Take a slot out of its bucket and empty it. */
+static void hd_gl_drop(int slot, int delete_texture) {
+    HdGlTexture* texture = &s_hd_gl_cache[slot];
+    int16_t* link = hd_gl_bucket_of(texture->key, texture->generation);
+    while (*link != slot + 1) link = &s_hd_gl_cache[*link - 1].next;
+    *link = texture->next;
+    if (delete_texture) glDeleteTextures(1, &texture->texture);
+    s_hd_gl_cache_bytes -= texture->bytes;
+    memset(texture, 0, sizeof(*texture));
+}
+uint64_t gl_renderer_hd_texture_bytes(void) { return s_hd_gl_cache_bytes; }
 
 static void hd_gl_clear(int keep_enlarged) {
     flush_flat_batch(); flush_tex_batch(); hiw_flush_queue();
     for (int i = 0; i < HD_GL_CACHE_CAP; ++i) {
-        HdGlTexture* texture = &s_hd_gl_cache[i];
+        const HdGlTexture* texture = &s_hd_gl_cache[i];
         if (!texture->texture || (keep_enlarged && texture->enlarged)) continue;
-        if (s_ctx) glDeleteTextures(1, &texture->texture);
-        s_hd_gl_cache_bytes -= texture->bytes;
-        memset(texture, 0, sizeof(*texture));
+        hd_gl_drop(i, s_ctx != NULL);
     }
     s_tb_hd_tex = 0;
 }
@@ -4098,9 +4101,10 @@ static GLuint hd_gl_texture(const GpuHdTextureImage* image) {
         !image->source_height || image->stride != (uint64_t)image->width * 4u ||
         image->width > (uint32_t)s_gl_max_dim || image->height > (uint32_t)s_gl_max_dim)
         return 0;
-    size_t bytes = (size_t)image->stride * image->height;
+    const size_t level0 = (size_t)image->stride * image->height;
+    const size_t bytes = p_glGenerateMipmap ? level0 + level0 / 3u : level0;
     if (bytes > HD_GL_CACHE_BUDGET) return 0;
-    if (!gpu_hd_textures_admit_upload(image->enlarged, bytes)) return 0;
+    if (!gpu_hd_textures_admit_upload(image->enlarged, level0)) return 0;
     while (free_slot < 0 || s_hd_gl_cache_bytes + bytes > HD_GL_CACHE_BUDGET) {
         int oldest = -1;
         for (int i = 0; i < HD_GL_CACHE_CAP; ++i)
@@ -4108,11 +4112,9 @@ static GLuint hd_gl_texture(const GpuHdTextureImage* image) {
                 s_hd_gl_cache[i].last_use < s_hd_gl_cache[oldest].last_use)) oldest = i;
         if (oldest < 0) return 0;
         flush_flat_batch(); flush_tex_batch(); hiw_flush_queue();
-        HdGlTexture* victim = &s_hd_gl_cache[oldest];
-        glDeleteTextures(1, &victim->texture);
+        hd_gl_drop(oldest, 1);
         gpu_hd_textures_note_gl_cache(1);
-        s_hd_gl_cache_bytes -= victim->bytes;
-        memset(victim, 0, sizeof(*victim)); free_slot = oldest;
+        free_slot = oldest;
     }
     /* A newly allocated image cannot affect pending draws, but TextureImage
      * changes GL bindings; their flush always binds its own complete state. */
@@ -4138,7 +4140,8 @@ static GLuint hd_gl_texture(const GpuHdTextureImage* image) {
     }
     texture->key = image->cache_key; texture->generation = image->generation;
     texture->last_use = ++s_hd_gl_cache_clock;
-    s_hd_gl_hint[hd_gl_hint_of(texture->key, texture->generation)] = (int16_t)(free_slot + 1);
+    int16_t* bucket = hd_gl_bucket_of(texture->key, texture->generation);
+    texture->next = *bucket; *bucket = (int16_t)(free_slot + 1);
     texture->bytes = bytes; s_hd_gl_cache_bytes += bytes;
     texture->width = image->width; texture->height = image->height;
     texture->enlarged = image->enlarged;

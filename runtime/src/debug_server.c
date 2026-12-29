@@ -10768,7 +10768,7 @@ static void handle_hd_textures(int id, const char *json)
              "\"applied_draws\":%llu,\"dumped_textures\":%llu,"
              "\"pending_dump_sources\":%llu,"
              "\"composition_hits\":%llu,\"composition_builds\":%llu,\"composition_pixels\":%llu,"
-             "\"gl_uploads\":%llu,\"gl_evictions\":%llu,"
+             "\"gl_uploads\":%llu,\"gl_evictions\":%llu,\"gl_bytes\":%llu,"
              "\"decoded_images\":%llu,\"decode_evictions\":%llu,\"decoded_bytes\":%llu,"
              "\"enlarge\":%d,\"auto_queued\":%llu,\"auto_enlarged\":%llu,\"auto_ready\":%llu,"
              "\"auto_held_back\":%llu,\"auto_bytes\":%llu,\"auto_draws\":%llu,"
@@ -10787,6 +10787,7 @@ static void handle_hd_textures(int id, const char *json)
              (unsigned long long)info.composition_hits, (unsigned long long)info.composition_builds,
              (unsigned long long)info.composition_pixels,
              (unsigned long long)info.gl_uploads, (unsigned long long)info.gl_evictions,
+             (unsigned long long)info.gl_bytes,
              (unsigned long long)info.decoded_images, (unsigned long long)info.decode_evictions,
              (unsigned long long)info.decoded_bytes, info.enlarge,
              (unsigned long long)info.auto_queued, (unsigned long long)info.auto_enlarged,

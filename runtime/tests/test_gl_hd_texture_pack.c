@@ -488,6 +488,41 @@ static void composition_scene(const char* root) {
     }
 }
 
+/* A scene can show more compositions than the CPU keeps. One that comes back
+ * has the name it had before, so its GPU copy is used: nothing is composed
+ * and nothing uploaded again, and no second copy piles up beside the first. */
+static void many_compositions_scene(void) {
+    enum { MANY=300 };
+    const uint16_t tp=12u|(2u<<7);
+    const int bounds[4]={0,0,7,2};
+    uint16_t row[8];
+    state();gr_vram_transfer_in(768,0,8,2,part_words);
+    for(int i=0;i<8;++i) row[i]=0x7c00;
+    gr_vram_transfer_in(768,2,8,1,row);
+    int ready=0;
+    for(int i=0;i<2000 && !ready;++i) {
+        GpuHdTextureImage image={0};
+        ready=gpu_hd_textures_acquire_draw(tp,0,0,bounds,0,0,&image) && image.width==32 && image.rgba[24*4]>200;
+        gpu_hd_textures_release_image(&image);if(!ready) SDL_Delay(1);
+    }
+    check(ready,"many compositions: the parts are decoded");
+    GpuHdTextureDiag start,seen,again;gpu_hd_textures_get_diag(&start);
+    for(int round=0;round<2;++round) {
+        for(int n=0;n<MANY;++n) {
+            for(int i=0;i<8;++i) row[i]=(uint16_t)(0x0400+n);
+            gr_vram_transfer_in(768,2,8,1,row);
+            gr_draw_textured_rect(2,2,8,3,0,0,0,0,tp);
+        }
+        capture();gpu_hd_textures_get_diag(round?&again:&seen);
+    }
+    check(seen.gl_uploads-start.gl_uploads==MANY,"each new composition reaches the GPU once");
+    check(seen.gl_bytes-start.gl_bytes>=(uint64_t)MANY*32*12*4*5/4,"the GPU bytes count the smaller levels too");
+    check(again.gl_uploads==seen.gl_uploads,"a composition that comes back is not uploaded again");
+    check(again.composition_builds==seen.composition_builds,"a composition the GPU still has is not composed again");
+    check(again.gl_bytes==seen.gl_bytes,"driving in circles does not fill the GPU memory");
+    check(sample(8,17)[1]>0 || sample(8,17)[0]>0,"the picture is still drawn");
+}
+
 static void cache_pressure_scene(const char* root) {
     uint16_t pressure_words[16]; for(int i=0;i<16;++i) pressure_words[i]=0x1234;
     DuckTextureKey key={0}; key.kind=DUCK_TEXTURE_UPLOAD;key.depth=HD_TEXTURE_DEPTH_16BPP;
@@ -837,6 +872,7 @@ int main(int argc,char** argv) {
           "ST black alpha127 remains occupied semitransparent black");
     gr_set_semi_transparency(0,0);
     composition_scene(argv[1]);state();wait_ready(0);wait_ready(1);
+    many_compositions_scene();state();gr_vram_transfer_in(512,0,4,4,source_words);wait_ready(0);wait_ready(1);
     cache_pressure_scene(argv[1]);
 
     /* A queued draw must consume its source before a later source overwrite.

@@ -39,6 +39,8 @@ int gl_renderer_fmv_hd_debug_json(char *out, size_t capacity);
 /* Only on the renderer thread, before the immediately following HD draw. */
 int gl_renderer_hd_texture_cached(uint64_t key, uint64_t generation,
                                  uint32_t* width, uint32_t* height);
+/* What the HD textures on the GPU take, smaller levels included. */
+uint64_t gl_renderer_hd_texture_bytes(void);
 
 /* Set the GL swap interval / vsync mode (1=vsync, 0=immediate, -1=adaptive).
  * Safe before or after context creation; applies live when a context exists. */

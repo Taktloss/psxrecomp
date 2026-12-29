@@ -1,3 +1,5 @@
+#define XXH_INLINE_ALL
+#include "../third_party/xxhash.h"
 #include "gpu_hd_textures.h"
 #include "gpu_gl_renderer.h"
 #include "hd_texture_pack.h"
@@ -76,7 +78,6 @@ struct Lease {
 std::unique_ptr<Session> session;
 const uint16_t* native_vram = nullptr;
 uint64_t generation = 1;
-uint64_t composition_serial = 0;
 
 struct DecodedParts {
     std::array<DuckTexturePixels, kMaxParts> pixels{};
@@ -195,6 +196,13 @@ std::vector<uint64_t> composition_signature(const HdTextureDrawQuery& query,
     }
     return signature;
 }
+/* The same picture has the same name whenever it is composed, so the GPU copy
+ * outlives the smaller CPU cache. Bit 63 marks compositions; bit 62 stays
+ * clear, it marks enlarged originals (hd_texture_auto.cpp). */
+uint64_t composition_key(const std::vector<uint64_t>& signature, uint64_t ready_mask) {
+    return (XXH3_64bits_withSeed(signature.data(), signature.size() * sizeof(uint64_t), ready_mask) >> 2) |
+        (UINT64_C(1) << 63);
+}
 std::shared_ptr<Composition> find_composition(const std::vector<uint64_t>& signature, uint64_t ready_mask) {
     for (auto& cached : session->compositions)
         if (cached->ready_mask == ready_mask && cached->signature == signature) {
@@ -236,6 +244,7 @@ std::shared_ptr<Composition> compose(const HdTextureDrawQuery& query,
     auto result = std::make_shared<Composition>();
     ++session->diag.composition_builds;
     session->diag.composition_pixels += static_cast<uint64_t>(width) * height;
+    result->cache_key = composition_key(signature, ready_mask);
     result->signature = std::move(signature); result->width = width; result->height = height;
     result->ready_mask = ready_mask;
     result->rgba.resize(bytes);
@@ -261,7 +270,6 @@ std::shared_ptr<Composition> compose(const HdTextureDrawQuery& query,
                 result->rgba.data() + (static_cast<size_t>(y) * width + x) * 4);
         }
     }
-    result->cache_key = (UINT64_C(1) << 63) | ++composition_serial;
     result->last_use = ++session->composition_clock;
     session->compositions.push_back(result); session->composition_bytes += bytes;
     return result;
@@ -468,6 +476,7 @@ extern "C" void gpu_hd_textures_get_diag(GpuHdTextureDiag* out) {
     out->decoded_bytes = info.decoded_bytes;
     out->dumped_textures = info.queued_dump_count; out->pending_dump_sources = info.pending_dump_sources;
     out->enlarge = session->enlarge;
+    out->gl_bytes = gl_renderer_hd_texture_bytes();
     if (session->enlarged) {
         const HdAutoStats stats = session->enlarged->stats();
         out->auto_queued = stats.queued; out->auto_enlarged = stats.enlarged; out->auto_ready = stats.ready;
@@ -699,6 +708,18 @@ FileResult acquire_file(const HdTextureDrawQuery& query, int semi, GpuHdTextureI
                  * pixels. Reuse it even after those decoded PNGs are evicted.
                  * Partial compositions still check for newly ready parts. */
                 lease->composition = find_composition(signature, full_mask);
+                const uint64_t full_key = lease->composition ? 0 : composition_key(signature, full_mask);
+                image->source_width = query.u_last - query.u_first + 1;
+                image->source_height = query.v_last - query.v_first + 1;
+                image->origin_u = query.u_first; image->origin_v = query.v_first;
+                image->alpha_mode = 4;
+                if (!lease->composition && allow_gl_cache &&
+                    gl_renderer_hd_texture_cached(full_key, generation, &image->width, &image->height)) {
+                    image->stride = image->width * 4u; image->cache_key = full_key;
+                    image->generation = generation; image->lease = lease.release();
+                    ++session->diag.ready_draws; ++session->diag.composition_hits;
+                    return FileResult::Ready;
+                }
                 if (!lease->composition) {
                     DecodedParts decoded; size_t ready = 0, broken = 0;
                     for (size_t i = 0; i < count; ++i) {
@@ -714,10 +735,7 @@ FileResult acquire_file(const HdTextureDrawQuery& query, int semi, GpuHdTextureI
                 const auto& composed = *lease->composition;
                 image->rgba = composed.rgba.data(); image->width = composed.width;
                 image->height = composed.height; image->stride = composed.width * 4u;
-                image->source_width = query.u_last - query.u_first + 1;
-                image->source_height = query.v_last - query.v_first + 1;
-                image->origin_u = query.u_first; image->origin_v = query.v_first;
-                image->cache_key = composed.cache_key; image->alpha_mode = 4;
+                image->cache_key = composed.cache_key;
             }
         } catch (const std::exception&) { return FileResult::Pending; }
     }
