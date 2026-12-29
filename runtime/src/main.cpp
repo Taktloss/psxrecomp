@@ -166,6 +166,7 @@ extern "C" uint32_t g_guest_last_store_addr, g_guest_last_store_val;
 
 #if defined(RECOMP_LAUNCHER)
 #include "recomp_launcher.h"   /* shared recomp-ui Dear ImGui launcher */
+#include "launcher_disc_choice.h"
 #include "launcher_vsync.h"
 #include "launcher_profile.h"  /* per-system variant profile (theme/caps bundle) */
 #include "launcher_boot_timing.h" /* PSX_LAUNCHER_BOOT_TIMING stamps */
@@ -19968,13 +19969,16 @@ int main(int argc, char** argv) {
 
             /* The launcher hands back the player's edits on Quit as well as on
              * Play (recomp_launcher.h: "*io still holds the edits"), so both
-             * fold them into seed. Disc choice stays Play-only: Quit launches
-             * nothing. */
+             * fold them into seed. The launcher's disc comes on Play only; a
+             * start menu may name one for Quit (launcher_disc_choice.h). */
             if (lr == 0 || lr == 1) {
                 seed.netplay_player_name = ls.netplay_player_name;
                 seed.has_netplay_player_name = true;
                 if (lr == 0 && rui_out_disc[0]) {
                     seed.disc_path = rui_out_disc;
+                    seed.has_disc_path = true;
+                } else if (lr == 1 && psx_launcher_disc_choice()[0]) {
+                    seed.disc_path = psx_launcher_disc_choice();
                     seed.has_disc_path = true;
                 }
                 /* Persist the Disc Selection choice next to the disc path, so
@@ -22579,6 +22583,10 @@ soft_return_lobby:
                 }
                 if (rui_out_disc[0]) {
                     us.disc_path = normalize_disc_path_for_launch(rui_out_disc);
+                    us.has_disc_path = true;
+                } else if (rui_rc == 1 && psx_launcher_disc_choice()[0]) {
+                    us.disc_path = normalize_disc_path_for_launch(
+                        psx_launcher_disc_choice());
                     us.has_disc_path = true;
                 }
                 us.renderer = ls.renderer;
