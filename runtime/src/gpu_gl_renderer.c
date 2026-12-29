@@ -4009,7 +4009,16 @@ static int   s_tb_depth = 0;                /* PGXP depth mode (batch key) */
 static int   s_tb_b3d = 0;                  /* bloom on: 3D (bloom source) batch (key) */
 static int   s_tb_mask = 0, s_tb_filter = 0;
 static GLuint s_tb_bank_tex;
-static GLuint s_tb_hd_tex;
+/* Replacement textures of a batch, in runs of vertices. A change of picture
+ * ends neither the batch nor its state: the draw binds the next picture and
+ * goes on in the same vertex buffer, still in painter order. Text in
+ * replacement pictures has one texture per letter, and a full flush for each
+ * letter (upload, program, blend and surface state) held a mobile GPU's page
+ * of text to 14 frames/s. */
+typedef struct { int first; GLuint tex; } HdRun;   /* tex 0: none needed so far */
+#define HD_RUNS_MAX (TEXBATCH_MAXV / 3)
+static HdRun  s_tb_run[HD_RUNS_MAX];
+static int    s_tb_run_n = 0;
 
 /* A 4x pack of a whole race scene is several hundred textures and several hundred
  * MiB with mips; a cache smaller than one scene re-uploads (and re-mips) every
@@ -4071,7 +4080,7 @@ static void hd_gl_clear(int keep_enlarged) {
         if (!texture->texture || (keep_enlarged && texture->enlarged)) continue;
         hd_gl_drop(i, s_ctx != NULL);
     }
-    s_tb_hd_tex = 0;
+    s_tb_run_n = 0;
 }
 void gl_renderer_clear_hd_texture_cache(void) {
     /* Pack (re)configuration: the render thread must be idle before the
@@ -4149,13 +4158,27 @@ static GLuint hd_gl_texture(const GpuHdTextureImage* image) {
     return texture->texture;
 }
 
-static void bind_textured_resources(GLuint source, GLuint palette, GLuint hd) {
+static void bind_textured_resources(GLuint source, GLuint palette) {
     p_glActiveTexture(PSXGL_TEXTURE0);
     glBindTexture(GL_TEXTURE_2D, source); p_glUniform1i(s_uVram, 0);
     p_glActiveTexture(PSXGL_TEXTURE0 + 1);
     glBindTexture(GL_TEXTURE_2D, palette); p_glUniform1i(s_uPalette, 1);
     p_glActiveTexture(PSXGL_TEXTURE0 + 2);
-    glBindTexture(GL_TEXTURE_2D, hd ? hd : s_up_tex); p_glUniform1i(s_uHdTexture, 2);
+    glBindTexture(GL_TEXTURE_2D, s_up_tex); p_glUniform1i(s_uHdTexture, 2);
+    p_glActiveTexture(PSXGL_TEXTURE0);
+}
+/* One pass over a textured batch: its runs, each with its picture bound. */
+static void tex_draw_runs(int nverts, const HdRun *run, int run_n) {
+    if (run_n == 0 || (run_n == 1 && !run[0].tex)) {
+        glDrawArrays(GL_TRIANGLES, 0, nverts);
+        return;
+    }
+    p_glActiveTexture(PSXGL_TEXTURE0 + 2);
+    for (int i = 0; i < run_n; i++) {
+        const int end = i + 1 < run_n ? run[i + 1].first : nverts;
+        glBindTexture(GL_TEXTURE_2D, run[i].tex);
+        glDrawArrays(GL_TRIANGLES, run[i].first, end - run[i].first);
+    }
     p_glActiveTexture(PSXGL_TEXTURE0);
 }
 static int   s_tb_twin[4] = {0, 0, 0, 0};
@@ -4275,18 +4298,19 @@ static int bcls_passes(int semi, int b3d) {
  * drawn under; track_stencil lets the canonical pass record deferred stencil
  * (a replay into the high-resolution window must not touch that flag). */
 static void tex_draw_passes_ex(int nverts, int semi, int tb_mask, int check,
-                               int track_stencil, int b3d) {
+                               int track_stencil, int b3d,
+                               const HdRun *run, int run_n) {
     p_glUniform1i(s_uSemimode, semi < 0 ? 0 : semi);
     if (semi < 0) {
         glDisable(GL_BLEND);
         mask_stencil_ex(tb_mask, check);
         p_glUniform1i(s_uSemipass, 0);                 /* all texels, one ordered colour pass */
-        glDrawArrays(GL_TRIANGLES, 0, nverts);
+        tex_draw_runs(nverts, run, run_n);
         if (check) {
             glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);  /* stencil-only fixup */
             mask_stencil_ex(1, check);
             p_glUniform1i(s_uSemipass, 2);             /* STP=1 texels set the mask bit */
-            glDrawArrays(GL_TRIANGLES, 0, nverts);
+            tex_draw_runs(nverts, run, run_n);
             glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         } else if (!tb_mask) {
             /* Alpha is already exact; defer its duplicate stencil encoding
@@ -4303,23 +4327,23 @@ static void tex_draw_passes_ex(int nverts, int semi, int tb_mask, int check,
         p_glBlendFuncSeparate(GL_ONE, PSXGL_SRC1_ALPHA, GL_ONE, GL_ZERO);
         if (tb_mask) mask_stencil_ex(1, check); else glDisable(GL_STENCIL_TEST);
         p_glUniform1i(s_uSemipass, 0);
-        glDrawArrays(GL_TRIANGLES, 0, nverts);
+        tex_draw_runs(nverts, run, run_n);
         if (!tb_mask && track_stencil) s_stencil_valid = 0;
     } else {
         glDisable(GL_BLEND);                           /* Pass 1: STP=0 texels (opaque) */
         mask_stencil_ex(tb_mask, check);
         p_glUniform1i(s_uSemipass, 1);
-        glDrawArrays(GL_TRIANGLES, 0, nverts);
+        tex_draw_runs(nverts, run, run_n);
         apply_psx_blend(semi);                         /* Pass 2: STP=1 texels (blended) */
         mask_stencil_ex(1, check);
         p_glUniform1i(s_uSemipass, 2);
-        glDrawArrays(GL_TRIANGLES, 0, nverts);
+        tex_draw_runs(nverts, run, run_n);
     }
     if (s_bcls_on && !s_fg_drawing) {
         const int bp = bcls_passes(semi, b3d);
         bcls_begin(1, 0);
-        if (bp & BCLS_CLEAR) { bcls_pass(1, 2); glDrawArrays(GL_TRIANGLES, 0, nverts); }
-        if (bp & BCLS_SET)   { bcls_pass(1, 1); glDrawArrays(GL_TRIANGLES, 0, nverts); }
+        if (bp & BCLS_CLEAR) { bcls_pass(1, 2); tex_draw_runs(nverts, run, run_n); }
+        if (bp & BCLS_SET)   { bcls_pass(1, 1); tex_draw_runs(nverts, run, run_n); }
         /* Back to the state the branch above ended in. */
         p_glUniform1i(s_tex_uBcls, 0);
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
@@ -4341,7 +4365,8 @@ static void tex_draw_passes_ex(int nverts, int semi, int tb_mask, int check,
     }
 }
 static void tex_batch_draw_passes(int nverts, int semi) {
-    tex_draw_passes_ex(nverts, semi, s_tb_mask, s_mask_check, 1, s_tb_b3d);
+    tex_draw_passes_ex(nverts, semi, s_tb_mask, s_mask_check, 1, s_tb_b3d,
+                       s_tb_run, s_tb_run_n);
 }
 
 /* ---- frame_perf CPU attribution (native-wide wedge hunt) ----------------- *
@@ -4411,7 +4436,8 @@ typedef struct {
     uint8_t mask;            /* tex: batch set-mask; geo: stencil write value */
     uint8_t check;           /* mask-check state at draw time */
     GLuint  tex;             /* sampled texture (bank or raw mirror) */
-    GLuint  palette, hd_tex;
+    GLuint  palette;
+    int     run_first, run_n;    /* tex: its replacement pictures, in s_hq_run */
     int     ax0, ay0, ax1, ay1;  /* draw area, inclusive */
     size_t  vfirst;          /* float offset into s_hq_v */
     int     vcount;          /* vertices */
@@ -4426,6 +4452,8 @@ static HiCmd  *s_hq = NULL;
 static int     s_hq_n = 0, s_hq_cap = 0;
 static float  *s_hq_v = NULL;
 static size_t  s_hq_vn = 0, s_hq_vcap = 0;
+static HdRun  *s_hq_run = NULL;
+static int     s_hq_run_n = 0, s_hq_run_cap = 0;
 static uint64_t s_hq_flushes = 0, s_hq_cmds = 0;
 
 static HiCmd *hiw_enqueue(int kind, const float *verts, int nverts, int stride) {
@@ -4502,13 +4530,23 @@ static void hiw_wide_set(HiCmd *c, int gate) {
 static int hiw_enqueue_tex(int nverts, int semi, int mirror, int gate) {
     int wq = hiw_wide_queue_ok(mirror);
     if (!wq && !hiw_area_touches()) return 0;
+    if (s_hq_run_n + s_tb_run_n > s_hq_run_cap) {
+        int cap = s_hq_run_cap ? s_hq_run_cap : 1024;
+        while (cap < s_hq_run_n + s_tb_run_n) cap *= 2;
+        HdRun *grown = (HdRun *)realloc(s_hq_run, (size_t)cap * sizeof(HdRun));
+        if (!grown) { hiw_flush_queue(); return 0; }
+        s_hq_run = grown; s_hq_run_cap = cap;
+    }
     HiCmd *c = hiw_enqueue(HQ_TEX, s_tb, nverts, TEXV);
     if (!c) { hiw_flush_queue(); return 0; }
     c->semi = (int8_t)semi;
     c->mask = (uint8_t)s_tb_mask;
     c->tex = s_tb_bank_tex ? s_tb_bank_tex : s_raw_tex;
     c->palette = s_tb_bank_tex && !s_tb_bank_live_clut ? s_tb_bank_tex : s_raw_tex;
-    c->hd_tex = s_tb_hd_tex;
+    c->run_first = s_hq_run_n;
+    c->run_n = s_tb_run_n;
+    if (s_tb_run_n) memcpy(s_hq_run + s_hq_run_n, s_tb_run, (size_t)s_tb_run_n * sizeof(HdRun));
+    s_hq_run_n += s_tb_run_n;
     if (wq) hiw_wide_set(c, gate);
     return wq;
 }
@@ -4562,12 +4600,13 @@ static void hiw_replay_wide(void) {
             p_glUniform1f(s_tex_uXoff, (float)c->wdx);
             p_glUniform1f(s_tex_uXscale, c->wscale);
             p_glUniform1f(s_tex_uXcenter, c->wcenter);
-            bind_textured_resources(c->tex, c->palette, c->hd_tex);
+            bind_textured_resources(c->tex, c->palette);
             p_glUniform1i(s_uMaskset, c->mask);
             p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * TEXV * sizeof(float)),
                            s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
             depth_apply_ex(c->depth, 1);
-            tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, -1);
+            tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, -1,
+                               s_hq_run + c->run_first, c->run_n);
             depth_restore_ex(c->depth, 1, c->vcount);
         } else {
             if (cur != HQ_GEO) {
@@ -4646,12 +4685,13 @@ static void hiw_flush_queue(void) {
                     p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tex_vbo);
                     cur = HQ_TEX;
                 }
-                bind_textured_resources(c->tex, c->palette, c->hd_tex);
+                bind_textured_resources(c->tex, c->palette);
                 p_glUniform1i(s_uMaskset, c->mask);
                 p_glBufferData(PSXGL_ARRAY_BUFFER, (ptrdiff_t)((size_t)c->vcount * TEXV * sizeof(float)),
                                s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
                 depth_apply_ex(c->depth, 1);
-                tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, -1);
+                tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, -1,
+                               s_hq_run + c->run_first, c->run_n);
                 depth_restore_ex(c->depth, 1, c->vcount);
             } else {
                 if (cur != HQ_GEO) {
@@ -4692,6 +4732,7 @@ static void hiw_flush_tail(void) {
     if (!s_hiw) p_glBindFramebuffer(PSXGL_FRAMEBUFFER, s_hr_fbo);
     s_hq_n = 0;
     s_hq_vn = 0;
+    s_hq_run_n = 0;
 }
 
 static void flush_tex_batch_impl(void) {
@@ -4705,7 +4746,7 @@ static void flush_tex_batch_impl(void) {
     hr_begin(1);
     p_glUseProgram(s_tex_prog);
     bind_textured_resources(s_tb_bank_tex ? s_tb_bank_tex : s_raw_tex,
-        s_tb_bank_tex && !s_tb_bank_live_clut ? s_tb_bank_tex : s_raw_tex, s_tb_hd_tex);
+        s_tb_bank_tex && !s_tb_bank_live_clut ? s_tb_bank_tex : s_raw_tex);
     p_glUniform1i(s_uMaskset, s_tb_mask);
     p_glBindVertexArray(s_tex_vao);
     p_glBindBuffer(PSXGL_ARRAY_BUFFER, s_tex_vbo);
@@ -5446,7 +5487,10 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
         if (tdmode) depth_before_tri();
         int reason = -1;
         if (s_tb_n > 0) {
-            if (s_tb_bank_tex != s_selected_bank_tex || s_tb_bank_live_clut != s_selected_bank_live_clut || s_tb_hd_tex != hd_tex) reason = 0;
+            if (s_tb_bank_tex != s_selected_bank_tex || s_tb_bank_live_clut != s_selected_bank_live_clut) reason = 0;
+            /* Under mask checking a new picture still ends the batch, for the
+             * reason given at the filter below. */
+            else if (s_mask_check && s_tb_run[s_tb_run_n - 1].tex != hd_tex) reason = 0;
             else if (isolate) reason = 0;
             else if (batch_semi != s_tb_semi) reason = 1;
             else if (s_mask_set != s_tb_mask) reason = 2;
@@ -5474,8 +5518,13 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
             s_tb_b3d = s_bcls_on && pgxp_tri_is_3d();
             s_tb_bank_tex = s_selected_bank_tex;
             s_tb_bank_live_clut = s_selected_bank_live_clut;
-            s_tb_hd_tex = hd_tex;
+            s_tb_run[0].first = 0; s_tb_run[0].tex = hd_tex; s_tb_run_n = 1;
             s_tb_twin[0] = twx; s_tb_twin[1] = twy; s_tb_twin[2] = tox; s_tb_twin[3] = toy;
+        }
+        /* Its picture: a primitive without one samples none and fits any run. */
+        if (hd_tex && s_tb_run[s_tb_run_n - 1].tex != hd_tex) {
+            if (s_tb_run[s_tb_run_n - 1].tex) s_tb_run[s_tb_run_n++].first = s_tb_n;
+            s_tb_run[s_tb_run_n - 1].tex = hd_tex;
         }
         /* The prim's window, exact as a float (20 bits). */
         float twin = (float)(twx | (twy << 5) | (tox << 10) | (toy << 15));

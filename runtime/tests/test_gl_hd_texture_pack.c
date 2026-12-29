@@ -523,6 +523,61 @@ static void many_compositions_scene(void) {
     check(sample(8,17)[1]>0 || sample(8,17)[0]>0,"the picture is still drawn");
 }
 
+/* Text in replacement pictures: every letter has its own texture. Neighbours
+ * share a batch, and the result is what drawing them one by one gives, order
+ * included (each letter overlaps the one before it). */
+static uint64_t mixed_batch_draw(int semi,int check_mask,int alone,uint64_t* applied) {
+    enum { MANY=20 };
+    const uint16_t tp=12u|(2u<<7);
+    uint64_t before[9],after[9];GpuHdTextureDiag a,b;
+    state();gr_fill_rect(0,0,16,16,0x0842);
+    gr_set_mask_bits(0,check_mask);gr_set_semi_transparency(semi,1);
+    flush_tex_batch();gl_renderer_batch_diag(before);gpu_hd_textures_get_diag(&a);
+    for(int n=0;n<MANY;++n) {
+        gr_draw_textured_rect(n%5,(n/5)*3,8,3,n*8,0,0,0,tp);
+        if(alone) flush_tex_batch();
+    }
+    flush_tex_batch();gl_renderer_batch_diag(after);gpu_hd_textures_get_diag(&b);
+    gr_set_mask_bits(0,0);gr_set_semi_transparency(0,0);capture();
+    *applied=b.applied_draws-a.applied_draws;
+    return after[0]-before[0];
+}
+static void mixed_batch_scene(void) {
+    enum { MANY=20 };
+    static uint8_t alone[64*64*4];
+    const uint16_t tp=12u|(2u<<7);
+    uint16_t row[8];
+    state();
+    for(int n=0;n<MANY;++n) {
+        gr_vram_transfer_in(768+n*8,0,8,2,part_words);
+        for(int i=0;i<8;++i) row[i]=(uint16_t)(0x0421*(n%8+1)+(n<<10)+n);
+        gr_vram_transfer_in(768+n*8,2,8,1,row);
+    }
+    int ready=0;
+    for(int i=0;i<2000 && !ready;++i) {
+        ready=1;
+        for(int n=0;n<MANY;++n) for(int semi=0;semi<2;++semi) {
+            const int bounds[4]={n*8,0,n*8+7,2};GpuHdTextureImage image={0};
+            ready&=gpu_hd_textures_acquire_draw(tp,0,0,bounds,0,semi,&image);
+            gpu_hd_textures_release_image(&image);
+        }
+        if(!ready) SDL_Delay(1);
+    }
+    check(ready,"mixed batch: all pictures are ready");
+    for(int semi=0;semi<2;++semi) for(int mask=0;mask<2;++mask) {
+        uint64_t applied=0,single,mixed;
+        single=mixed_batch_draw(semi,mask,1,&applied);
+        check(applied>=MANY,"mixed batch: every letter draws its replacement");
+        memcpy(alone,pixels,sizeof(alone));
+        mixed=mixed_batch_draw(semi,mask,0,&applied);
+        printf("mixed batch: semi %d mask check %d: %llu draws alone, %llu together\n",semi,mask,
+               (unsigned long long)single,(unsigned long long)mixed);
+        check(!memcmp(alone,pixels,sizeof(alone)),"mixed batch: same pixels as one by one");
+        if(!mask && gl_batch_classify(semi?1:-1,0,0).isolate==0)
+            check(mixed==1,"mixed batch: a new picture does not end the batch");
+    }
+}
+
 static void cache_pressure_scene(const char* root) {
     uint16_t pressure_words[16]; for(int i=0;i<16;++i) pressure_words[i]=0x1234;
     DuckTextureKey key={0}; key.kind=DUCK_TEXTURE_UPLOAD;key.depth=HD_TEXTURE_DEPTH_16BPP;
@@ -873,6 +928,7 @@ int main(int argc,char** argv) {
     gr_set_semi_transparency(0,0);
     composition_scene(argv[1]);state();wait_ready(0);wait_ready(1);
     many_compositions_scene();state();gr_vram_transfer_in(512,0,4,4,source_words);wait_ready(0);wait_ready(1);
+    mixed_batch_scene();state();gr_vram_transfer_in(512,0,4,4,source_words);wait_ready(0);wait_ready(1);
     cache_pressure_scene(argv[1]);
 
     /* A queued draw must consume its source before a later source overwrite.
