@@ -13,7 +13,11 @@
 
 GlBatchClass gl_batch_policy_hle(int semi, int mask_check, int bank_batch) {
     if (!mask_check && semi != 2) {
-        GlBatchClass c = {4, 0};
+        GlBatchClass c = {4, 0, 0};
+        return c;
+    }
+    if (!mask_check && semi == 2 && !bank_batch) {
+        GlBatchClass c = {2, 0, 1};
         return c;
     }
     return gl_batch_policy_lle(semi, mask_check, bank_batch);

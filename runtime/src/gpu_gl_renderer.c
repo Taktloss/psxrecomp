@@ -4004,6 +4004,7 @@ static void wide_clear_bd_scale(GLint uScale, GLint uCenter) {
 #define TEXBATCH_MAXV 8190                 /* multiple of 3; ~2730 tris */
 static float s_tb[TEXBATCH_MAXV * TEXV];
 static int   s_tb_n = 0;                    /* verts queued */
+static int   s_tb_box_tris = 0;             /* its triangles tb_overlaps has boxed */
 static int   s_tb_semi = -2;
 static int   s_tb_depth = 0;                /* PGXP depth mode (batch key) */
 static int   s_tb_b3d = 0;                  /* bloom on: 3D (bloom source) batch (key) */
@@ -4740,6 +4741,7 @@ static void flush_tex_batch_impl(void) {
     wide_stencil_ready();   /* before any of this batch's GL state */
     int nverts = s_tb_n, semi = s_tb_semi, dmode = s_tb_depth;
     s_tb_n = 0;                             /* clear first: re-entrancy safe */
+    s_tb_box_tris = 0;
     double cw_t0 = cw_ms();
     s_cw_batches++; s_batch_total++; s_cw_flush_depth++;
 
@@ -5404,6 +5406,68 @@ static void gpu_line(int x0,int y0,uint16_t c0,int x1,int y1,uint16_t c1,int sem
  * implementation for GL/VK/SW, see gpu_uv.h. */
 #include "gpu_uv.h"
 
+/* Do two triangles on the pixel grid share no pixel? They do not if an edge of
+ * one has the other on its far side; triangles that only touch along it (the
+ * halves of a sprite, letters side by side) share none under the fill rule. */
+static int tris_apart(const int *ax, const int *ay, const int *bx, const int *by) {
+    for (int turn = 0; turn < 2; turn++) {
+        for (int i = 0; i < 3; i++) {
+            const int j = (i + 1) % 3, k = (i + 2) % 3;
+            const int64_t ex = ax[j] - ax[i], ey = ay[j] - ay[i];
+            const int64_t in = ex * (ay[k] - ay[i]) - ey * (ax[k] - ax[i]);
+            if (in == 0) return 1;                 /* no area: draws nothing */
+            int far = 1;
+            for (int n = 0; n < 3 && far; n++) {
+                const int64_t side = ex * (by[n] - ay[i]) - ey * (bx[n] - ax[i]);
+                far = in > 0 ? side <= 0 : side >= 0;
+            }
+            if (far) return 1;
+        }
+        const int *t = ax; ax = bx; bx = t;
+        t = ay; ay = by; by = t;
+    }
+    return 0;
+}
+
+/* Does the primitive overlap one in the open batch? Only batches of the
+ * `apart` class (gl_batch_policy.h) ask. A box around every TB_BOX triangles
+ * keeps a page of text cheap: its letters come line by line. */
+#define TB_BOX 32
+static int s_tb_box[TEXBATCH_MAXV / 3 / TB_BOX + 1][4];
+static int tb_overlaps(const int *xs, const int *ys) {
+    const int n = s_tb_n / 3;
+    for (; s_tb_box_tris < n; s_tb_box_tris++) {
+        int *box = s_tb_box[s_tb_box_tris / TB_BOX];
+        const float *v = &s_tb[s_tb_box_tris * 3 * TEXV];
+        if (s_tb_box_tris % TB_BOX == 0) { box[0] = box[1] = INT_MAX; box[2] = box[3] = INT_MIN; }
+        for (int i = 0; i < 3; i++, v += TEXV) {
+            const int x = (int)v[0], y = (int)v[1];
+            if (x < box[0]) box[0] = x;
+            if (y < box[1]) box[1] = y;
+            if (x > box[2]) box[2] = x;
+            if (y > box[3]) box[3] = y;
+        }
+    }
+    int x0 = xs[0], y0 = ys[0], x1 = xs[0], y1 = ys[0];
+    for (int i = 1; i < 3; i++) {
+        if (xs[i] < x0) x0 = xs[i];
+        if (ys[i] < y0) y0 = ys[i];
+        if (xs[i] > x1) x1 = xs[i];
+        if (ys[i] > y1) y1 = ys[i];
+    }
+    for (int b = 0; b * TB_BOX < n; b++) {
+        const int *box = s_tb_box[b];
+        if (x0 >= box[2] || x1 <= box[0] || y0 >= box[3] || y1 <= box[1]) continue;
+        for (int t = b * TB_BOX; t < n && t < (b + 1) * TB_BOX; t++) {
+            const float *v = &s_tb[t * 3 * TEXV];
+            const int tx[3] = {(int)v[0], (int)v[TEXV], (int)v[2 * TEXV]};
+            const int ty[3] = {(int)v[1], (int)v[TEXV + 1], (int)v[2 * TEXV + 1]};
+            if (!tris_apart(xs, ys, tx, ty)) return 1;
+        }
+    }
+    return 0;
+}
+
 /* Textured triangle. Always two passes split by the per-texel STP bit so the
  * stencil (mask) write value is constant within each pass; the semi pass is
  * also where PS1 blending applies. lim = uv sampling bounds (see
@@ -5480,9 +5544,12 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
 #endif
         const GlBatchClass batch_class = dual ? gl_batch_classify(semi, s_mask_check,
             mod_texture_bank_batchable(s_selected_bank_tex != 0, s_mask_check, semi))
-            : (GlBatchClass){semi, semi >= 0};      /* never the dual-source key: alone, in two passes */
+            : (GlBatchClass){semi, semi >= 0, 0};      /* never the dual-source key: alone, in two passes */
         const int batch_semi = batch_class.key;
-        const int isolate = batch_class.isolate;
+        /* Depth-tested and wide-stretched primitives, and vertices off the
+         * pixel grid, are not where the overlap test below looks. */
+        const int apart = batch_class.apart && !gate && !pgxp_tri_is_3d() && !s_pc_valid;
+        const int isolate = batch_class.isolate || (batch_class.apart && !apart);
         const int tdmode = pgxp_tri_depth_mode(semi);
         if (tdmode) depth_before_tri();
         int reason = -1;
@@ -5506,6 +5573,7 @@ static void gpu_textured_triangle(const int *xs, const int *ys,
             /* Bloom marks a batch in two passes (clear, then sources), so
              * one batch holds either 3D sources or not: painter order. */
             else if (s_bcls_on && pgxp_tri_is_3d() != s_tb_b3d) reason = 7;
+            else if (apart && tb_overlaps(xs, ys)) reason = 1;
         }
         if (reason >= 0) {
             s_batch_reason[reason]++;

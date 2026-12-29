@@ -20,10 +20,14 @@
  * HLE: opaque primitives and modes 0/1/3 share one painter-ordered
  *      dual-source draw while mask checking is off. GL blends the primitives
  *      of one draw in order, so the result equals drawing them one by one.
- *      Mode 2 (subtractive) and mask-checked draws keep the LLE behaviour. */
+ *      Mode 2 (subtractive) needs its own blend equation, so its two passes
+ *      stay; they may cover several primitives as long as no two of them
+ *      overlap (`apart`), since then no pixel sees more than one of them.
+ *      Mask-checked draws keep the LLE behaviour. */
 typedef struct {
     int key;
     int isolate;
+    int apart;      /* may share a draw only with primitives it does not overlap */
 } GlBatchClass;
 
 GlBatchClass gl_batch_policy_lle(int semi, int mask_check, int bank_batch);

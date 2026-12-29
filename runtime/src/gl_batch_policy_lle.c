@@ -2,7 +2,7 @@
 #include "gl_batch_policy.h"
 
 GlBatchClass gl_batch_policy_lle(int semi, int mask_check, int bank_batch) {
-    GlBatchClass c;
+    GlBatchClass c = {0};
     /* Dual-source (4) carries semi modes 0/1/3 with mask checking off; opaque
      * keeps its own key. Mixing opaque+semi under one key needs every queued
      * primitive to composite in order, which this tier does not rely on. */

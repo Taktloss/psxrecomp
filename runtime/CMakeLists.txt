@@ -712,6 +712,18 @@ if(BUILD_TESTING)
                 --sdl-library "$<TARGET_FILE:SDL3::SDL3-static>"
                 --output "${CMAKE_CURRENT_BINARY_DIR}/gl-hd-texture-results")
         set_tests_properties(gl_hd_texture_pack_test PROPERTIES LABELS "gpu;opengl;hardware" TIMEOUT 180)
+        # The same scenes with the grouping tier most builds use.
+        add_test(NAME gl_hd_texture_pack_hle_test
+            COMMAND "${Python3_EXECUTABLE}"
+                "${CMAKE_CURRENT_SOURCE_DIR}/tests/run_gl_texture_filter.py"
+                --hd-pack --batch-hle --fixture "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_gl_hd_texture_pack.c"
+                --cc "${CMAKE_C_COMPILER}" --cxx "${CMAKE_CXX_COMPILER}"
+                --webp-include "$<TARGET_PROPERTY:psx_texture_image_decode,PSX_WEBP_INCLUDE_DIR>"
+                --webp-decoder "$<TARGET_FILE:webpdecoder>"
+                --sdl-include "$<TARGET_PROPERTY:SDL3::Headers,INTERFACE_INCLUDE_DIRECTORIES>"
+                --sdl-library "$<TARGET_FILE:SDL3::SDL3-static>"
+                --output "${CMAKE_CURRENT_BINARY_DIR}/gl-hd-texture-hle-results")
+        set_tests_properties(gl_hd_texture_pack_hle_test PROPERTIES LABELS "gpu;opengl;hardware" TIMEOUT 180)
         # [video] fmv_chroma_smoothing: 24-bit presents lose their 2x2 chroma
         # blocks, luma kept; 15-bit presents and off are byte-identical.
         add_test(NAME gl_fmv_chroma_test

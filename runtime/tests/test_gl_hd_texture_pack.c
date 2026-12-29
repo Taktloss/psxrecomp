@@ -525,16 +525,20 @@ static void many_compositions_scene(void) {
 
 /* Text in replacement pictures: every letter has its own texture. Neighbours
  * share a batch, and the result is what drawing them one by one gives, order
- * included (each letter overlaps the one before it). */
-static uint64_t mixed_batch_draw(int semi,int check_mask,int alone,uint64_t* applied) {
+ * included (each letter overlaps the one before it, or stands apart from it).
+ * semi: 0 opaque, 1 additive, 2 subtractive, 3 subtractive without pictures,
+ * from texels that partly blend and partly cover. */
+static uint64_t mixed_batch_draw(int semi,int check_mask,int apart,int alone,uint64_t* applied) {
     enum { MANY=20 };
+    const int plain=semi==3,v=plain?8:0;
     const uint16_t tp=12u|(2u<<7);
     uint64_t before[9],after[9];GpuHdTextureDiag a,b;
-    state();gr_fill_rect(0,0,16,16,0x0842);
-    gr_set_mask_bits(0,check_mask);gr_set_semi_transparency(semi,1);
+    state();gr_fill_rect(0,0,16,32,semi>=2?0x7fff:0x0842);
+    gr_set_mask_bits(0,check_mask);gr_set_semi_transparency(semi!=0,plain?2:semi);
     flush_tex_batch();gl_renderer_batch_diag(before);gpu_hd_textures_get_diag(&a);
     for(int n=0;n<MANY;++n) {
-        gr_draw_textured_rect(n%5,(n/5)*3,8,3,n*8,0,0,0,tp);
+        if(apart) gr_draw_textured_rect((n%2)*8,(n/2)*3,8,3,n*8,v,0,0,tp);
+        else gr_draw_textured_rect(n%5,(n/5)*3,8,3,n*8,v,0,0,tp);
         if(alone) flush_tex_batch();
     }
     flush_tex_batch();gl_renderer_batch_diag(after);gpu_hd_textures_get_diag(&b);
@@ -552,6 +556,10 @@ static void mixed_batch_scene(void) {
         gr_vram_transfer_in(768+n*8,0,8,2,part_words);
         for(int i=0;i<8;++i) row[i]=(uint16_t)(0x0421*(n%8+1)+(n<<10)+n);
         gr_vram_transfer_in(768+n*8,2,8,1,row);
+        for(int y=0;y<3;++y) {
+            for(int i=0;i<8;++i) row[i]=(uint16_t)(0x0421*(1+(n*5+i*3+y)%9)|((n*2+i+y)%3?0x8000:0));
+            gr_vram_transfer_in(768+n*8,8+y,8,1,row);
+        }
     }
     int ready=0;
     for(int i=0;i<2000 && !ready;++i) {
@@ -564,16 +572,16 @@ static void mixed_batch_scene(void) {
         if(!ready) SDL_Delay(1);
     }
     check(ready,"mixed batch: all pictures are ready");
-    for(int semi=0;semi<2;++semi) for(int mask=0;mask<2;++mask) {
+    for(int semi=0;semi<4;++semi) for(int mask=0;mask<2;++mask) for(int apart=0;apart<2;++apart) {
         uint64_t applied=0,single,mixed;
-        single=mixed_batch_draw(semi,mask,1,&applied);
-        check(applied>=MANY,"mixed batch: every letter draws its replacement");
+        single=mixed_batch_draw(semi,mask,apart,1,&applied);
+        if(semi<3) check(applied>=MANY,"mixed batch: every letter draws its replacement");
         memcpy(alone,pixels,sizeof(alone));
-        mixed=mixed_batch_draw(semi,mask,0,&applied);
-        printf("mixed batch: semi %d mask check %d: %llu draws alone, %llu together\n",semi,mask,
+        mixed=mixed_batch_draw(semi,mask,apart,0,&applied);
+        printf("mixed batch: semi %d mask check %d apart %d: %llu draws alone, %llu together\n",semi,mask,apart,
                (unsigned long long)single,(unsigned long long)mixed);
         check(!memcmp(alone,pixels,sizeof(alone)),"mixed batch: same pixels as one by one");
-        if(!mask && gl_batch_classify(semi?1:-1,0,0).isolate==0)
+        if(!mask && (semi>=2 ? apart && !gl_batch_classify(1,0,0).isolate : !gl_batch_classify(semi?1:-1,0,0).isolate))
             check(mixed==1,"mixed batch: a new picture does not end the batch");
     }
 }
