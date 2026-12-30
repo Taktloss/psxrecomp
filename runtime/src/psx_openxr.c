@@ -137,6 +137,7 @@ int psx_openxr_surface_valid(const PSXModOpenXRSurface *v) {
 /* Android (Pico 4 / Quest class): OpenGL ES + the Khronos Android loader. */
 #include <GLES3/gl32.h>
 #include <EGL/egl.h>
+#include <pthread.h>
 #include <jni.h>
 #include <SDL3/SDL_system.h>
 #define XR_USE_PLATFORM_ANDROID
@@ -173,7 +174,7 @@ static XrInstance s_instance;
 static int s_have_bd_controller,s_have_perf_ext;
 static int s_quad_stereo;
 static int s_screen_pending=1;
-static float s_screen_pos[3],s_screen_q[4]={0,0,0,1};
+static float s_screen_head[3],s_screen_yaw,s_screen_pos[3],s_screen_q[4]={0,0,0,1};
 static XrSystemId s_system;
 static XrSession s_session;
 static XrSpace s_space;
@@ -447,6 +448,65 @@ static int initialize(void) {
     }
     s_stats.initialized=1;s_stats.stage="waiting_session";return 1;
 }
+#if defined(__ANDROID__)
+/* xrWaitFrame blocks until the headset wants its next picture. Called on the
+ * emulation thread that wait is lost for the game, so a helper thread runs it
+ * as soon as the previous frame has ended; the frame's own begin/end stay on
+ * the thread that owns the graphics context. */
+enum { XRW_IDLE, XRW_ASKED, XRW_DONE };
+static pthread_mutex_t s_xrw_lock=PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t s_xrw_cond=PTHREAD_COND_INITIALIZER;
+static int s_xrw_thread,s_xrw_state=XRW_IDLE;
+static XrSession s_xrw_session;static XrFrameState s_xrw_frame;static XrResult s_xrw_result;
+static void *xrw_main(void *unused) {
+    (void)unused;(void)SDL_GetAndroidJNIEnv(); /* attaches this thread, a runtime may call Java */
+    pthread_mutex_lock(&s_xrw_lock);
+    for(;;) {
+        while(s_xrw_state!=XRW_ASKED)pthread_cond_wait(&s_xrw_cond,&s_xrw_lock);
+        XrSession session=s_xrw_session;
+        pthread_mutex_unlock(&s_xrw_lock);
+        XrFrameWaitInfo wait={XR_TYPE_FRAME_WAIT_INFO};XrFrameState fs={XR_TYPE_FRAME_STATE};
+        XrResult r=xrWaitFrame(session,&wait,&fs);
+        pthread_mutex_lock(&s_xrw_lock);
+        s_xrw_frame=fs;s_xrw_result=r;s_xrw_state=XRW_DONE;
+        pthread_cond_broadcast(&s_xrw_cond);
+    }
+    return NULL;
+}
+static void xrw_ask(void) {
+    pthread_mutex_lock(&s_xrw_lock);
+    if(!s_xrw_thread) {
+        pthread_t t;
+        if(pthread_create(&t,NULL,xrw_main,NULL)==0){pthread_detach(t);s_xrw_thread=1;}
+    }
+    if(s_xrw_thread && s_xrw_state==XRW_IDLE) {
+        s_xrw_session=s_session;s_xrw_state=XRW_ASKED;pthread_cond_broadcast(&s_xrw_cond);
+    }
+    pthread_mutex_unlock(&s_xrw_lock);
+}
+/* The wait asked for earlier; 0 when there is none and the caller waits itself. */
+static int xrw_take(XrFrameState *fs,XrResult *result) {
+    pthread_mutex_lock(&s_xrw_lock);
+    const int asked=s_xrw_state!=XRW_IDLE;
+    while(s_xrw_state==XRW_ASKED)pthread_cond_wait(&s_xrw_cond,&s_xrw_lock);
+    if(asked){*fs=s_xrw_frame;*result=s_xrw_result;s_xrw_state=XRW_IDLE;}
+    pthread_mutex_unlock(&s_xrw_lock);
+    return asked;
+}
+#endif
+/* Before the session ends or goes away: no wait may still use it. */
+static void xrw_drain(void) {
+#if defined(__ANDROID__)
+    XrFrameState fs;XrResult r;(void)xrw_take(&fs,&r);
+#endif
+}
+static XrResult wait_frame(XrFrameState *fs) {
+#if defined(__ANDROID__)
+    XrResult r;if(xrw_take(fs,&r))return r;
+#endif
+    XrFrameWaitInfo wait={XR_TYPE_FRAME_WAIT_INFO};
+    return xrWaitFrame(s_session,&wait,fs);
+}
 static int events(void) {
     for(;;) {
         XrEventDataBuffer event={XR_TYPE_EVENT_DATA_BUFFER};
@@ -462,6 +522,7 @@ static int events(void) {
                 if(!check(xrBeginSession(s_session,&begin),"begin_session"))return 0;
                 s_stats.running=1;
             } else if(e->state==XR_SESSION_STATE_STOPPING) {
+                xrw_drain();
                 if(!check(xrEndSession(s_session),"end_session"))return 0;
                 s_stats.running=0;
             } else if(e->state==XR_SESSION_STATE_LOSS_PENDING) {
@@ -527,6 +588,7 @@ static void xr_destroy(void) {
     /* A new session must not inherit the previous one's display times: the
      * first delta after a re-init would be meaningless. */
     s_prev_display_valid=0;s_prev_display_time=0;
+    xrw_drain();
     for(int eye=0;eye<2;eye++) {
         for(int k=0;k<2;k++) {
             if(s_pose_space[eye][k])xrDestroySpace(s_pose_space[eye][k]);
@@ -638,7 +700,7 @@ int psx_openxr_view(uint32_t eye,PSXModRenderView *out) {
 #endif
     return 0;
 }
-int psx_openxr_input(PSXModOpenXRInput *out) {
+static int input_poll(PSXModOpenXRInput *out) {
     if(!out || out->struct_size!=sizeof *out)return 0;
     uint64_t seq=s_input.sequence+1;
     memset(&s_input,0,sizeof s_input);s_input.struct_size=sizeof s_input;s_input.sequence=seq;
@@ -699,6 +761,34 @@ int psx_openxr_input(PSXModOpenXRInput *out) {
     if(!s_input.focused)hands_clear();
     *out=s_input;return 1; /* Always a fresh neutral sample when unavailable. */
 }
+#if defined(PSX_OPENXR) && defined(__ANDROID__)
+/* Where the emulation thread's time goes while it hands over a picture. */
+static uint64_t s_cost_image,s_cost_copy,s_cost_end;
+#endif
+/* With the render thread the session belongs to the thread that draws: it polls
+ * the controllers with every picture, the emulation thread takes the last answer. */
+#if defined(PSX_OPENXR) && defined(__ANDROID__)
+static pthread_mutex_t s_last_lock=PTHREAD_MUTEX_INITIALIZER;
+static PSXModOpenXRInput s_last;static int s_last_ok;
+static void input_publish(int poll) {
+    if(!gl_renderer_render_thread_active())return;
+    PSXModOpenXRInput now;memset(&now,0,sizeof now);now.struct_size=sizeof now;
+    int ok=poll && input_poll(&now);
+    pthread_mutex_lock(&s_last_lock);s_last=now;s_last_ok=ok;pthread_mutex_unlock(&s_last_lock);
+}
+#endif
+int psx_openxr_input(PSXModOpenXRInput *out) {
+#if defined(PSX_OPENXR) && defined(__ANDROID__)
+    if(gl_renderer_render_thread_active()) {
+        if(!out || out->struct_size!=sizeof *out)return 0;
+        pthread_mutex_lock(&s_last_lock);
+        int ok=s_last_ok;if(ok)*out=s_last;
+        pthread_mutex_unlock(&s_last_lock);
+        return ok;
+    }
+#endif
+    return input_poll(out);
+}
 int psx_openxr_begin(int width,int height,double units) {
 #if defined(PSX_OPENXR)
     if(!s_stats.enabled || s_stats.frame_open)return 0;
@@ -725,7 +815,11 @@ int psx_openxr_begin(int width,int height,double units) {
         }
         s_recovering=0;
     }
-    if(!events() || !s_stats.running){(void)service_loss();return 0;}
+    if(!events() || !s_stats.running){(void)service_loss();
+#if defined(__ANDROID__)
+        input_publish(0); /* nothing stays pressed while the headset is away */
+#endif
+        return 0;}
     /* Open this frame's trace record before the blocking waits. The record is
      * committed by psx_openxr_end(); the two failure returns below commit it
      * themselves so a lost session cannot leave a record open forever. */
@@ -734,8 +828,8 @@ int psx_openxr_begin(int width,int height,double units) {
      * lost tracking, bad view maths) cannot report a stale pose age. */
     s_pose_sample_ticks=0;
     uint64_t trace_t = gl_renderer_perf_ticks();
-    XrFrameWaitInfo wait={XR_TYPE_FRAME_WAIT_INFO};XrFrameState fs={XR_TYPE_FRAME_STATE};
-    if(!check(xrWaitFrame(s_session,&wait,&fs),"wait_frame")){
+    XrFrameState fs={XR_TYPE_FRAME_STATE};
+    if(!check(wait_frame(&fs),"wait_frame")){
         psx_frame_trace_add(PSX_TRACE_XR_WAIT_FRAME, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
         /* Session-level submission failure: the stereo cadence context is gone,
          * so drop any stale pair-time estimate rather than carrying it into the
@@ -746,8 +840,10 @@ int psx_openxr_begin(int width,int height,double units) {
 #if defined(__ANDROID__)
     { /* how long the emulation thread blocks in xrWaitFrame (the headset runs at its own rate) */
       static uint64_t acc,mx,n; uint64_t us=xr_trace_us(gl_renderer_perf_ticks()-trace_t);
-      acc+=us; if(us>mx)mx=us; if(++n==200){fprintf(stdout,"psxrecomp: xr waitframe avg=%lluus max=%lluus period=%lldus\n",
-          (unsigned long long)(acc/n),(unsigned long long)mx,(long long)(fs.predictedDisplayPeriod/1000));acc=mx=n=0;} }
+      acc+=us; if(us>mx)mx=us; if(++n==200){fprintf(stdout,"psxrecomp: xr waitframe avg=%lluus max=%lluus period=%lldus image=%lluus copy=%lluus end=%lluus\n",
+          (unsigned long long)(acc/n),(unsigned long long)mx,(long long)(fs.predictedDisplayPeriod/1000),
+          (unsigned long long)(s_cost_image/n),(unsigned long long)(s_cost_copy/n),(unsigned long long)(s_cost_end/n));
+          acc=mx=n=0;s_cost_image=s_cost_copy=s_cost_end=0;} }
 #endif
     s_stats.waits++;s_time=fs.predictedDisplayTime;s_stats.predicted_time=(uint64_t)s_time;
     /* The runtime's own clock between submissions. This is the cadence the
@@ -881,6 +977,9 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
          * code is a success code and must not be mistaken for it. */
         if(wr==XR_TIMEOUT_EXPIRED){wi.timeout=2000000000;wr=xrWaitSwapchainImage(s_chain[eye],&wi);}
         psx_frame_trace_add(PSX_TRACE_XR_WAIT_IMAGE, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
+#if defined(__ANDROID__)
+        s_cost_image+=xr_trace_us(gl_renderer_perf_ticks()-trace_t);
+#endif
         int writable=check(wr,"wait_image") && wr==XR_SUCCESS;
         if(writable) {
             trace_t = gl_renderer_perf_ticks();
@@ -888,6 +987,9 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
                 s_stats.stage="copy_image";s_stats.failures++;complete=0;
             }
             psx_frame_trace_add(PSX_TRACE_XR_COPY, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
+#if defined(__ANDROID__)
+        s_cost_copy+=xr_trace_us(gl_renderer_perf_ticks()-trace_t);
+#endif
             trace_t = gl_renderer_perf_ticks();
             XrSwapchainImageReleaseInfo ri={XR_TYPE_SWAPCHAIN_IMAGE_RELEASE_INFO};
             if(!check(xrReleaseSwapchainImage(s_chain[eye],&ri),"release"))complete=0;
@@ -921,11 +1023,14 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
         const float hx=(a->position.x+b->position.x)*.5f,hy=(a->position.y+b->position.y)*.5f,hz=(a->position.z+b->position.z)*.5f;
         const float qx=a->orientation.x,qy=a->orientation.y,qz=a->orientation.z,qw=a->orientation.w;
         const float th=atan2f(2.f*(qx*qz+qw*qy),1.f-2.f*(qx*qx+qy*qy));
-        s_screen_pos[0]=hx-sinf(th)*(float)s_quad_distance;s_screen_pos[1]=hy;s_screen_pos[2]=hz-cosf(th)*(float)s_quad_distance;
+        s_screen_head[0]=hx;s_screen_head[1]=hy;s_screen_head[2]=hz;s_screen_yaw=th;
         s_screen_q[0]=0;s_screen_q[1]=sinf(th*.5f);s_screen_q[2]=0;s_screen_q[3]=cosf(th*.5f);
         s_screen_pending=0;
     }
     if(quad && s_quad_stereo) {
+        /* From where the head was then: a new distance moves the screen at once. */
+        s_screen_pos[0]=s_screen_head[0]-sinf(s_screen_yaw)*(float)s_quad_distance;s_screen_pos[1]=s_screen_head[1];
+        s_screen_pos[2]=s_screen_head[2]-cosf(s_screen_yaw)*(float)s_quad_distance;
         surface.pose.position.x=s_screen_pos[0];surface.pose.position.y=s_screen_pos[1];surface.pose.position.z=s_screen_pos[2];
         surface.pose.orientation.x=s_screen_q[0];surface.pose.orientation.y=s_screen_q[1];
         surface.pose.orientation.z=s_screen_q[2];surface.pose.orientation.w=s_screen_q[3];
@@ -941,7 +1046,13 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
     end.layerCount=complete?((quad && s_quad_stereo)?2:1):0;end.layers=complete?layers:NULL;
     trace_t = gl_renderer_perf_ticks();
     int ok=check(xrEndFrame(s_session,&end),"end_frame");s_stats.frame_open=0;
+#if defined(__ANDROID__)
+    if(ok && s_stats.running && !s_reset_pending && !s_exit_pending)xrw_ask();
+#endif
     psx_frame_trace_add(PSX_TRACE_XR_END_FRAME, xr_trace_us(gl_renderer_perf_ticks()-trace_t));
+#if defined(__ANDROID__)
+        s_cost_end+=xr_trace_us(gl_renderer_perf_ticks()-trace_t);
+#endif
     if(s_pose_sample_ticks)
         psx_frame_trace_add(PSX_TRACE_POSE_AGE,
                             xr_trace_us(gl_renderer_perf_ticks()-s_pose_sample_ticks));
@@ -968,6 +1079,9 @@ int psx_openxr_end(int keep,PSXOpenXRCopy copy) {
     if(ok && complete)s_stats.stage="submitted";
     s_quad_distance=s_quad_width=s_quad_height=0;
     psx_frame_trace_commit();
+#if defined(__ANDROID__)
+    input_publish(1);
+#endif
     (void)service_loss(); /* after the frame is closed: lost session / bad swapchain */
     return ok && complete;
 #else

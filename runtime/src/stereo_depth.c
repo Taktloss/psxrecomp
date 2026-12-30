@@ -5,6 +5,7 @@
 #define GH STEREO_DEPTH_H
 static uint8_t s_cur[GW * GH];
 static uint8_t s_ready[2][GW * GH];
+static uint8_t s_over[2][GW * GH];   /* 255: 2D drawn over the scene (HUD); s_ready keeps the scene behind it */
 static int s_pw[2] = {512, 512}, s_ph[2] = {256, 256};
 static uint64_t s_gen = 0;
 static uint32_t s_tris_cur = 0, s_tris_last = 0;
@@ -176,7 +177,7 @@ void stereo_depth_set_flat(int on) {
     s_flat = on;
     if (!on || !s_enabled) return;
     memset(s_ready[0], clampi((int)(0.45f * 127.0f + 0.5f), 1, 255), sizeof s_ready[0]);
-    memcpy(s_ready[1], s_ready[0], sizeof s_ready[0]);
+    memcpy(s_ready[1], s_ready[0], sizeof s_ready[0]); memset(s_over, 0, sizeof s_over);
     if (!s_pw[0]) { s_pw[0] = s_pw[1] = 512; s_ph[0] = s_ph[1] = 256; }
     s_tmax[0] = s_tmax[1] = 0.45f;
     s_gen++;
@@ -191,7 +192,7 @@ void stereo_depth_frame_end(int pic_w, int pic_h) {
     if (s_last_pub_n > 150 && n3d < s_last_pub_n * 35u / 100u && s_skipped < 4) { s_skipped++; return; }
     s_skipped = 0; s_last_pub_n = n3d;
     /* shift history */
-    memcpy(s_ready[1], s_ready[0], sizeof s_ready[0]);
+    memcpy(s_ready[1], s_ready[0], sizeof s_ready[0]); memcpy(s_over[1], s_over[0], sizeof s_over[0]);
     s_pw[1] = s_pw[0]; s_ph[1] = s_ph[0];
     /* Fill holes (the half of a quad only seen as one triangle, gaps between tiles): a few rounds of
      * "empty cell takes the largest 4-neighbour". Growth stays small, so the far background stays empty. */
@@ -210,7 +211,13 @@ void stereo_depth_frame_end(int pic_w, int pic_h) {
         }
     }
     /* 2D drawn after the last 3D triangle of the frame is HUD: screen plane. Earlier 2D is scene sprite. */
-    for (int i = 0; i < GW * GH; i++) if (s_2dseq[i] > s_last3d) s_ready[0][i] = 0;
+    memset(s_over[0], 0, sizeof s_over[0]);
+    /* One cell wider: a glyph that only touches a cell must not lose its edge to the scene beside it. */
+    if (s_gpu_tris) for (int y = 0; y < GH; y++) for (int x = 0; x < GW; x++) {
+        if (s_2dseq[y * GW + x] <= s_last3d) continue;
+        for (int j = y > 0 ? y - 1 : 0; j <= y + 1 && j < GH; j++)
+            for (int i = x > 0 ? x - 1 : 0; i <= x + 1 && i < GW; i++) s_over[0][j * GW + i] = 255;
+    }
     if (s_gpu_tris == 0) {
         /* 2D-only frame (menu): depth by number of cards stacked on a cell. 1 = background (behind the screen),
          * 2 = on the screen plane, 3+ = in front. A 3x3 box blur keeps the edges soft. */
@@ -242,3 +249,4 @@ const uint8_t *stereo_depth_get(int age, int *pic_w, int *pic_h, uint64_t *gener
     if (generation) *generation = s_gen;
     return s_ready[age];
 }
+const uint8_t *stereo_depth_overlay(int age) { return s_over[age > 0 ? 1 : 0]; }

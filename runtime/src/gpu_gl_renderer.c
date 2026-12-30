@@ -103,6 +103,7 @@
 #include "openxr_color.h"
 #include "present_thread.h"
 #include "stereo_depth.h"
+static void sd_picture_shown(void);
 #include "host_deadline.h"
 
 #include "psx_sdl.h"
@@ -1626,7 +1627,7 @@ static void pres_record(int path, int dx, int dy, int w, int h,
     s_native_surface_pending=s_native_surface_enabled &&
         (path==GL_PRES_VRAM || path==GL_PRES_WIDE || path==GL_PRES_CPU || path==GL_PRES_BLANK);
     if (path==GL_PRES_VRAM || path==GL_PRES_WIDE || path==GL_PRES_CPU || path==GL_PRES_BLANK)
-        stereo_depth_frame_end(w, h);   /* geometry seen since the last shown frame */
+        { stereo_depth_frame_end(w, h); sd_picture_shown(); }   /* geometry seen since the last shown frame */
     s_native_surface_rect[0]=lx;s_native_surface_rect[1]=ly;
     s_native_surface_rect[2]=lw;s_native_surface_rect[3]=lh;
     /* The ring metadata stays always-on, but pixel probing must not: each
@@ -5184,16 +5185,44 @@ static void seam_sz(const float B[3][3], float z[3]) {
     for (int k = 0; k < 3; k++) z[k] = o[k];
 }
 
-/* Diorama stereo depth: note every drawn primitive in draw order (stereo_depth.c). */
+/* Diorama stereo depth: note every drawn primitive in draw order (stereo_depth.c).
+ * Its map is laid out like the picture, so it needs the corner of the picture a primitive is drawn into. The
+ * drawing offset is not that corner: a game may move it to draw a model in a small window of the picture.
+ * The corners are those of the last two pictures shown (two buffers take turns). */
+static struct { int x, y; } s_sd_pic[2];
+static int s_sd_pics, s_sd_w, s_sd_h;
+static void sd_picture_shown(void) {
+    GpuDisplayInfo di;
+    gpu_get_display_info(&di);
+    const int x = (int)di.display_x, y = (int)di.display_y, w = (int)di.width, h = (int)di.height;
+    if (w != s_sd_w || h != s_sd_h) { s_sd_w = w; s_sd_h = h; s_sd_pics = 0; }
+    if (s_sd_pics && s_sd_pic[0].x == x && s_sd_pic[0].y == y) return;
+    s_sd_pic[1] = s_sd_pic[0]; s_sd_pic[0].x = x; s_sd_pic[0].y = y;
+    if (s_sd_pics < 2) s_sd_pics++;
+}
+/* 0: drawn outside of both pictures, so it is not seen */
+static int sd_corner(int *ox, int *oy) {
+    for (int i = s_sd_pics - 1; i >= 0; i--)          /* the one not on the screen first */
+        if (s_area_x1 < s_sd_pic[i].x + s_sd_w && s_area_x2 >= s_sd_pic[i].x &&
+            s_area_y1 < s_sd_pic[i].y + s_sd_h && s_area_y2 >= s_sd_pic[i].y) {
+            *ox = s_sd_pic[i].x; *oy = s_sd_pic[i].y;
+            return 1;
+        }
+    *ox = s_off_x; *oy = s_off_y;
+    return s_sd_pics < 2;                              /* the other buffer is not known yet */
+}
 static void sd_note_tri(const int *xs, const int *ys) {
-    if (!stereo_depth_enabled()) return;
+    int ox, oy;
+    if (!stereo_depth_enabled() || !sd_corner(&ox, &oy)) return;
     float x[3], y[3];
     for (int i = 0; i < 3; i++) {
         x[i] = s_pc_valid ? s_pc_x[i] : (float)xs[i];
         y[i] = s_pc_valid ? s_pc_y[i] : (float)ys[i];
     }
-    if (pgxp_tri_is_3d()) stereo_depth_gpu_tri(x, y, s_pz, s_off_x, s_off_y);
-    else stereo_depth_gpu_tri(x, y, NULL, s_off_x, s_off_y);
+    /* A model in a small window of the picture (offset not at the corner) has a depth of its own, far too near
+     * for the picture around it: it belongs to the page it is shown on. */
+    if (pgxp_tri_is_3d() && s_off_x == ox && s_off_y == oy) stereo_depth_gpu_tri(x, y, s_pz, ox, oy);
+    else stereo_depth_gpu_tri(x, y, NULL, ox, oy);
 }
 static void gpu_geometry(GLenum mode, const int *xs, const int *ys,
                          const uint16_t *cs, int n, int semi) {
@@ -5725,7 +5754,7 @@ static void wide_flat_rect_direct(int wx, int y, int ww, int h, uint16_t c, int 
 }
 
 static void gpu_flat_rect(int x,int y,int w,int h,uint16_t c,int semi) {
-    stereo_depth_gpu_rect(x, y, w, h, s_off_x, s_off_y);
+    { int ox, oy; if (stereo_depth_enabled() && sd_corner(&ox, &oy)) stereo_depth_gpu_rect(x, y, w, h, ox, oy); }
     if (w <= 0 || h <= 0) return;
     /* Full-screen 2D overlay (pause gray-filter / load fade): a flat rect
      * spanning the whole 4:3 framebuffer must cover the whole wide surface too,
@@ -5776,7 +5805,7 @@ static void gpu_flat_rect(int x,int y,int w,int h,uint16_t c,int semi) {
 static void gpu_textured_rect(int x,int y,int w,int h,
                               int u0,int v0,int u1,int v1,
                               uint16_t clut_x,uint16_t clut_y,uint16_t tp,int semi) {
-    stereo_depth_gpu_rect(x, y, w, h, s_off_x, s_off_y);
+    { int ox, oy; if (stereo_depth_enabled() && sd_corner(&ox, &oy)) stereo_depth_gpu_rect(x, y, w, h, ox, oy); }
     if (w <= 0 || h <= 0) return;
     float mr=s_mod_r/255.0f, mg=s_mod_g/255.0f, mb=s_mod_b/255.0f;
     float col[9]={mr,mg,mb, mr,mg,mb, mr,mg,mb};
@@ -10146,6 +10175,7 @@ static const char *XR_WARP_FS =
     "uniform float u_eye; uniform float u_sep; uniform float u_conv; uniform float u_dmax; uniform vec2 u_dscale;\n"
     "uniform int u_linear; out vec4 frag;\n"
     "float tz(float x, float y){ return texture(u_depth, vec2(x * u_dscale.x, (1.0 - y) * u_dscale.y)).r * (255.0 / 127.0); }\n"
+    "bool over(float x, float y){ return texelFetch(u_depth, ivec2(clamp(vec2(x * u_dscale.x, (1.0 - y) * u_dscale.y), vec2(0.0), vec2(0.9999)) * vec2(textureSize(u_depth, 0))), 0).g > 0.5; }\n"
     "void main(){\n"
     "  /* Search along the possible shift for the source pixel that lands HERE in this eye; the nearest wins.\n"
     "   * A source pixel xs lands at xs - eye*D(xs). Sharp text/edges keep their shape this way. */\n"
@@ -10153,12 +10183,22 @@ static const char *XR_WARP_FS =
     "  float stp = 2.0 * u_dmax / float(N - 1);\n"
     "  float tol = stp * 0.75 + 1e-5;\n"
     "  float best = -1.0; float bx = v_uv.x;\n"
-    "  for (int i = 0; i < N; i++) {\n"
+    "  /* HUD and text stay where they are: nothing of the scene moves over them, and they do not move over the scene. */\n"
+    "  bool hud = over(v_uv.x, v_uv.y);\n"
+    "  for (int i = 0; i < N && !hud; i++) {\n"
     "    float xs = v_uv.x - u_dmax + float(i) * stp;\n"
     "    float t = tz(xs, v_uv.y);\n"
     "    float D = t > 0.0 ? (t - u_conv) * u_sep : 0.0;\n"
     "    float xf = xs - u_eye * D;\n"
-    "    if (abs(xf - v_uv.x) <= tol && t >= best) { best = t; bx = xs; }\n"
+    "    if (abs(xf - v_uv.x) <= tol && t >= best && !over(xs, v_uv.y)) { best = t; bx = xs; }\n"
+    "  }\n"
+    "  /* The search only knows N places: on a slope the result would jump from one to the next and cut letters apart.\n"
+    "   * Go on to the exact place, as long as it lies on the same surface. */\n"
+    "  for (int k = 0; k < 4 && best >= 0.0; k++) {\n"
+    "    float xn = v_uv.x + u_eye * (best > 0.0 ? (best - u_conv) * u_sep : 0.0);\n"
+    "    float tn = tz(xn, v_uv.y);\n"
+    "    if (abs(tn - best) > 0.08 || (tn > 0.0) != (best > 0.0) || over(xn, v_uv.y)) break;\n"
+    "    bx = xn; best = tn;\n"
     "  }\n"
     "  vec4 c = texture(u_tex, vec2(clamp(bx, 0.0, 1.0), v_uv.y));\n"
     "  if (u_linear != 0) c.rgb = mix(c.rgb/12.92, pow((c.rgb+0.055)/1.055, vec3(2.4)), greaterThan(c.rgb, vec3(0.04045)));\n"
@@ -10179,11 +10219,25 @@ static void openxr_stereo_env(void) {
     { float step = 0.30f; if ((e = getenv("PSX_XR_MENU_STEP"))) step = (float)atof(e); stereo_depth_set_menu(s_xr_conv, step); }
     if ((e = getenv("PSX_XR_SPRITE_BOOST"))) stereo_depth_set_sprite_boost((float)atof(e));
 }
+/* The screen in front of the player; may be changed while the game runs. depth 0: flat. */
+static float s_xr_cinema_width = 2.4f, s_xr_cinema_distance = 2.0f;
+void psx_xr_cinema(float depth, float width, float distance) {
+    openxr_stereo_env();
+    s_xr_stereo_cinema = depth > 0;
+    if (depth > 0) s_xr_sep = depth;
+    s_native_surface_width = s_xr_cinema_width = width;
+    s_native_surface_distance = s_xr_cinema_distance = distance;
+}
 /* Upload the newest depth grid. Returns the picture size it covers, 0 if none. */
 static int openxr_depth_upload(int *pic_w, int *pic_h) {
     uint64_t gen = 0;
     const uint8_t *m = stereo_depth_get(s_xr_depth_age, pic_w, pic_h, &gen);
     if (!m) return 0;
+    static uint8_t both[STEREO_DEPTH_W * STEREO_DEPTH_H * 2];   /* depth, HUD */
+    if (!s_xr_depth_tex || gen != s_xr_depth_gen) {
+        const uint8_t *o = stereo_depth_overlay(s_xr_depth_age);
+        for (int i = 0; i < STEREO_DEPTH_W * STEREO_DEPTH_H; i++) { both[2 * i] = m[i]; both[2 * i + 1] = o[i]; }
+    }
     GLint binding, active, unpack;
     glGetIntegerv(0x84E0, &active); p_glActiveTexture(PSXGL_TEXTURE0 + 1);
     glGetIntegerv(GL_TEXTURE_BINDING_2D, &binding); glGetIntegerv(GL_UNPACK_ALIGNMENT, &unpack);
@@ -10195,14 +10249,14 @@ static int openxr_depth_upload(int *pic_w, int *pic_h) {
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_S, GL_CLAMP_TO_EDGE);
         glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_WRAP_T, GL_CLAMP_TO_EDGE);
         glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-        glTexImage2D(GL_TEXTURE_2D, 0, 0x8229 /* GL_R8 */, STEREO_DEPTH_W, STEREO_DEPTH_H, 0, 0x1903 /* GL_RED */,
-                     GL_UNSIGNED_BYTE, m);
+        glTexImage2D(GL_TEXTURE_2D, 0, 0x822B /* GL_RG8 */, STEREO_DEPTH_W, STEREO_DEPTH_H, 0, 0x8227 /* GL_RG */,
+                     GL_UNSIGNED_BYTE, both);
         s_xr_depth_gen = gen;
     } else {
         glBindTexture(GL_TEXTURE_2D, s_xr_depth_tex);
         if (gen != s_xr_depth_gen) {
             glPixelStorei(GL_UNPACK_ALIGNMENT, 1);
-            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, STEREO_DEPTH_W, STEREO_DEPTH_H, 0x1903, GL_UNSIGNED_BYTE, m);
+            glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, STEREO_DEPTH_W, STEREO_DEPTH_H, 0x8227, GL_UNSIGNED_BYTE, both);
             s_xr_depth_gen = gen;
         }
     }
@@ -10309,6 +10363,7 @@ static int openxr_copy_native(uint32_t eye,uint32_t texture,int w,int h) {
 }
 #if defined(__ANDROID__)
 extern void psx_android_xr_pump_input(void);
+extern int psx_android_menu_is_open(void);
 #endif
 static void openxr_present_native(void) {
     int ww=0,wh=0,*r=s_native_surface_rect;
@@ -10322,7 +10377,7 @@ static void openxr_present_native(void) {
             (void)psx_openxr_enable(1);
             stereo_depth_set_enabled(1);
             s_native_surface_enabled = 1; s_native_surface_pending = 0;
-            s_native_surface_distance = 2.0; s_native_surface_width = 2.4; s_native_surface_units = 1000.0;
+            s_native_surface_distance = s_xr_cinema_distance; s_native_surface_width = s_xr_cinema_width; s_native_surface_units = 1000.0;
         }
         static unsigned s_xr_log_n = 0;
         if ((s_xr_log_n++ % 200u) == 0) {
@@ -11100,6 +11155,9 @@ static void gl_swap_with_osd(void) {
 #if defined(PSX_GLES)
     p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);   /* hr_end left the surface bound */
 #endif
+#if defined(__ANDROID__)
+    if (!psx_android_menu_is_open())   /* its picture goes to the headset below, instead of the game's */
+#endif
     openxr_present_native(); /* Copy guest content before host-only overlays. */
     s_native_surface_pending=0; /* Hold-last/resim cannot reuse a native source. */
 #ifndef PSX_NO_DEBUG_TOOLS
@@ -11142,6 +11200,21 @@ static void gl_swap_with_osd(void) {
              * registered. */
             psx_host_hud_draw(ww, wh);
             psx_host_overlay_draw(ww, wh);
+#if defined(__ANDROID__)
+            /* The headset's own menu lies over a game that stands still: no frame of the guest carries it to the
+             * eyes, so the finished window goes there. */
+            if (psx_android_menu_is_open()) {
+                /* the menu stays within 16:9; as high as the game's 4:3 */
+                const int w = ww * 9 > wh * 16 ? wh * 16 / 9 : ww;
+                const int middle[4] = {(ww - w) / 2, 0, w, wh};
+                const double width = s_native_surface_width;
+                memcpy(s_native_surface_rect, middle, sizeof middle);
+                s_native_surface_pending = s_native_surface_enabled;
+                s_native_surface_width = width * .75 * w / wh;
+                openxr_present_native();
+                s_native_surface_width = width;
+            }
+#endif
         }
     }
     if (!rth_replaying()) host_osd_present_done();   /* replay: done at record */
@@ -12539,7 +12612,11 @@ static int gl_rth_eligible(void) {
     return s_raster_ok && s_ctx && !s_cpu_auth_dual && !s_depth24_skip_up &&
            !(s_hd_native_authority && s_rth_a0_open) &&
            !gpu_display_is_depth24() && !s_interp_enabled && !s_pass_active &&
-           !psx_netplay_active() && !psx_openxr_session_active() &&
+           !psx_netplay_active() &&
+#if !defined(__ANDROID__)
+           !psx_openxr_session_active() &&
+#endif
+           /* Android headset: the screen in the room is handed over with the present, on the thread that draws. */
            gr_backend() == GR_BACKEND_OPENGL;
 }
 

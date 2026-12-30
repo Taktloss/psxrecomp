@@ -34,6 +34,8 @@ void stereo_depth_frame_end(int pic_w, int pic_h);
  * round(127 * 2000 / SZ) clamped 1..255), picture size it covers, generation count.
  * `age` 0 = newest completed frame, 1 = the one before. Returns NULL before the first. */
 const uint8_t *stereo_depth_get(int age, int *pic_w, int *pic_h, uint64_t *generation);
+/* Same grid: 255 where 2D was drawn over the finished scene (HUD, text). It belongs on the screen plane. */
+const uint8_t *stereo_depth_overlay(int age);
 uint32_t stereo_depth_last_tri_count(void);
 float stereo_depth_tmax(int age);   /* largest inverse depth (t = 2000/z) of the map, for the shift search range */
 void stereo_depth_set_enabled(int on);

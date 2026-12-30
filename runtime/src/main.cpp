@@ -8989,12 +8989,9 @@ static void savestate_menu_host_pause_loop(void) {
 }
 
 #if defined(__ANDROID__)
-extern "C" int psx_android_menu_is_open(void);
-extern "C" int psx_android_menu_poll(void);
-extern "C" int psx_android_menu_take_action(void);
 #include <jni.h>
 /* Start the launcher activity again (new process): used after the menu wrote args.txt/env.txt. */
-static void psx_android_relaunch(void) {
+extern "C" void psx_android_relaunch(void) {
     JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
     jobject act = (jobject)SDL_GetAndroidActivity();
     if (!env || !act) return;
@@ -9013,36 +9010,6 @@ static void psx_android_relaunch(void) {
     jmethodID sa = env->GetMethodID(cls, "startActivity", "(Landroid/content/Intent;)V");
     env->CallVoidMethod(act, sa, in);
     std::fprintf(stderr, "psxrecomp: relaunch requested\n");
-}
-/* Freeze the guest while the VR menu is open; input comes from the Pico controllers (android_xr_input). */
-static void android_menu_pause_loop(void) {
-    psx_local_mouse_begin(sdl_window, false);
-    psx_local_mouse_reset();
-    freeze_heartbeat_set_paused(1);
-    psx_sdl_audio_set_paused(sdl_audio_device, 1);
-    while (psx_android_menu_is_open()) {
-#ifndef PSX_NO_DEBUG_TOOLS
-        debug_server_poll();
-#endif
-        SDL_Event ev;
-        while (SDL_PollEvent(&ev)) {
-            if (ev.type == SDL_QUIT) {
-                psx_crash_trace_set_exit_origin("sdl_window_close");
-                shutdown_runtime();
-                std::exit(0);
-            }
-        }
-        rewind_pause_present();
-        const int act = psx_android_menu_take_action();
-        if (act == 1) { psx_android_relaunch(); SDL_Delay(400); shutdown_runtime(); _exit(0); }
-        if (act == 2) { psx_crash_trace_set_exit_origin("vr_menu_exit"); shutdown_runtime(); std::exit(0); }
-        starvation_watchdog_heartbeat();
-        SDL_Delay(8);
-    }
-    psx_sdl_audio_set_paused(sdl_audio_device, 0);
-    freeze_heartbeat_set_paused(0);
-    present_session_reset();
-    g_audio_cycle_resync = 1;
 }
 #endif
 
@@ -9606,9 +9573,6 @@ static NetplayVblankEpilogue sdl_vblank_present_body(void) {
         psx_rewind_note_frame();
         psx_rewind_present_tick((uint32_t)SDL_GetTicks());
         if (psx_runtime_menu_is_open()) runtime_menu_host_loop();
-#if defined(__ANDROID__)
-        if (psx_android_menu_poll()) android_menu_pause_loop();
-#endif
         if (savestate_menu_open)
             savestate_menu_host_pause_loop();
         if (psx_rewind_is_open())
@@ -17892,7 +17856,7 @@ static void psx_android_prepare(int& argc, char**& argv) {
             if (eq != std::string::npos && el[0] != '#') setenv(el.substr(0, eq).c_str(), el.substr(eq + 1).c_str(), 1);
         }
     }
-    setenv("PSX_INTERNAL_RESOLUTION", "720p", 0); setenv("PSX_SUPERSAMPLE", "1.0", 0); setenv("PSX_GL_KEEP_FBO", "1", 0); setenv("PSX_PERSPECTIVE_TEXTURING", "1", 0); setenv("PSX_AA_MODE", "off", 0);
+    setenv("PSX_SUPERSAMPLE", "1.0", 0); setenv("PSX_GL_KEEP_FBO", "1", 0); setenv("PSX_PERSPECTIVE_TEXTURING", "1", 0); setenv("PSX_AA_MODE", "off", 0);
     std::fprintf(stderr, "psxrecomp: android cwd=%s\n", dir);
     std::fprintf(stderr, "psxrecomp: android thread %s\n", s_android_perf_msg.c_str());
     std::ifstream f("args.txt");

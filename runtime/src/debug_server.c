@@ -10367,7 +10367,7 @@ static void handle_get_snapshots(int id, const char *json)
 #include "png_write.h"   /* png_write_rgb + zlib/CRC helpers (shared with Beetle) */
 
 /* Stereo depth map dump: {"cmd":"stereo_depth_dump","enable":1,"path":"depth.png","age":0}.
- * Grey = 1/z (white near), black = no geometry. */
+ * Grey = 1/z (white near), black = no geometry, green = 2D drawn over the scene (HUD). */
 static void handle_stereo_depth_dump(int id, const char *json)
 {
     extern const uint8_t *stereo_depth_get(int, int *, int *, uint64_t *);
@@ -10385,7 +10385,8 @@ static void handle_stereo_depth_dump(int id, const char *json)
     const int w = 256, h = 128;
     uint8_t *rgb = (uint8_t *)malloc((size_t)w * h * 3);
     if (!rgb) { send_err(id, "oom"); return; }
-    for (int i = 0; i < w * h; i++) rgb[i*3] = rgb[i*3+1] = rgb[i*3+2] = m[i];
+    extern const uint8_t *stereo_depth_overlay(int); const uint8_t *over = stereo_depth_overlay(age);
+    for (int i = 0; i < w * h; i++) { rgb[i*3] = rgb[i*3+2] = m[i]; rgb[i*3+1] = over[i] ? 255 : m[i]; }
     FILE *f = fopen(path, "wb");
     int ok = 0;
     if (f) { ok = png_write_rgb(f, rgb, w, h); fclose(f); }
