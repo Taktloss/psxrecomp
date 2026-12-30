@@ -110,6 +110,9 @@ static void sd_picture_shown(void);
 #if defined(__ANDROID__)
 /* Android: OpenGL ES 3.x. Desktop-only entry points and enums are mapped below. */
 #define PSX_GLES 1
+#if defined(PSX_OPENXR)
+#define PSX_XR_CINEMA 1      /* a standalone headset: the game on a screen in the room */
+#endif
 #include <GLES3/gl32.h>
 #include <GLES2/gl2ext.h>
 #include <EGL/egl.h>
@@ -10361,13 +10364,13 @@ static int openxr_copy_native(uint32_t eye,uint32_t texture,int w,int h) {
     if(srgb)glEnable(0x8DB9);
     p_glDeleteFramebuffers(1,&target);return ok;
 }
-#if defined(__ANDROID__)
+#if defined(PSX_XR_CINEMA)
 extern void psx_android_xr_pump_input(void);
 extern int psx_android_menu_is_open(void);
 #endif
 static void openxr_present_native(void) {
     int ww=0,wh=0,*r=s_native_surface_rect;
-#if defined(__ANDROID__)
+#if defined(PSX_XR_CINEMA)
     psx_android_xr_pump_input();
     /* Android standalone headset: show the game as a cinema screen. */
     {
@@ -11155,7 +11158,7 @@ static void gl_swap_with_osd(void) {
 #if defined(PSX_GLES)
     p_glBindFramebuffer(PSXGL_FRAMEBUFFER, 0);   /* hr_end left the surface bound */
 #endif
-#if defined(__ANDROID__)
+#if defined(PSX_XR_CINEMA)
     if (!psx_android_menu_is_open())   /* its picture goes to the headset below, instead of the game's */
 #endif
     openxr_present_native(); /* Copy guest content before host-only overlays. */
@@ -11200,7 +11203,7 @@ static void gl_swap_with_osd(void) {
              * registered. */
             psx_host_hud_draw(ww, wh);
             psx_host_overlay_draw(ww, wh);
-#if defined(__ANDROID__)
+#if defined(PSX_XR_CINEMA)
             /* The headset's own menu lies over a game that stands still: no frame of the guest carries it to the
              * eyes, so the finished window goes there. */
             if (psx_android_menu_is_open()) {
@@ -12613,7 +12616,7 @@ static int gl_rth_eligible(void) {
            !(s_hd_native_authority && s_rth_a0_open) &&
            !gpu_display_is_depth24() && !s_interp_enabled && !s_pass_active &&
            !psx_netplay_active() &&
-#if !defined(__ANDROID__)
+#if !defined(PSX_XR_CINEMA)
            !psx_openxr_session_active() &&
 #endif
            /* Android headset: the screen in the room is handed over with the present, on the thread that draws. */

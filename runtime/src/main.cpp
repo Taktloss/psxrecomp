@@ -1337,8 +1337,6 @@ extern "C" void psx_mod_set_texture_filter(int mode) {
     g_mod_texfilter = mode;
     gr_set_texture_filter(mode);
 }
-/* [video] offer_frame_generation: the title shows the Smooth motion row. */
-static bool          g_offer_frame_generation = false;
 #if defined(RECOMP_LAUNCHER)
 /* Rows that are not PSX Settings any more: what the built-in CRT Filter,
  * Image Filtering, Enhanced Audio, Rewind and Internal Resolution mods
@@ -1349,6 +1347,8 @@ static bool          g_offer_frame_generation = false;
  * applies. (The Sample rate row is the profile's hide_audio_freq, which a
  * GameInfo cannot clear: an older recomp-ui still draws it, and the runtime
  * ignores what it returns.) */
+/* [video] offer_frame_generation: the title shows the Smooth motion row. */
+static bool          g_offer_frame_generation = false;
 static void psx_launcher_hide_mod_owned_rows(RecompLauncherCGameInfo* gi) {
 #ifdef RECOMP_LAUNCHER_HAS_VSYNC_VRR
     gi->has_vsync_vrr = 1;
@@ -5826,9 +5826,10 @@ static void open_player(PlayerInput& p, int self_slot) {
     for (int i = 0; i < joysticks; i++) {
         if (!SDL_IsGameController(i)) continue;
 #if defined(__ANDROID__)
-        { /* Android system-injected pseudo device; never a real pad. */
-            const char* jn = SDL_GetJoystickNameForID(SDL_JoystickGetDeviceInstanceID(i));
-            if (jn && (std::strcmp(jn, "virtual_input_device") == 0 || std::strncmp(jn, "pvr-virtual-input", 17) == 0)) continue;
+        {   /* the system's own injection device, never a real pad */
+            const char* name = SDL_GetJoystickNameForID(SDL_JoystickGetDeviceInstanceID(i));
+            if (name && std::strcmp(name, "virtual_input_device") == 0) continue;
+            if (name && std::strncmp(name, "pvr-virtual-input", 17) == 0) continue;   /* the same of a headset */
         }
 #endif
         SDL_JoystickGUID g = SDL_JoystickGetDeviceGUID(i);
@@ -8987,31 +8988,6 @@ static void savestate_menu_host_pause_loop(void) {
     /* Swallow the close press; a just-queued save must not snapshot it. */
     savestate_input_guard_arm();
 }
-
-#if defined(__ANDROID__)
-#include <jni.h>
-/* Start the launcher activity again (new process): used after the menu wrote args.txt/env.txt. */
-extern "C" void psx_android_relaunch(void) {
-    JNIEnv* env = (JNIEnv*)SDL_GetAndroidJNIEnv();
-    jobject act = (jobject)SDL_GetAndroidActivity();
-    if (!env || !act) return;
-    jclass cls = env->GetObjectClass(act);
-    jmethodID gpm = env->GetMethodID(cls, "getPackageManager", "()Landroid/content/pm/PackageManager;");
-    jmethodID gpn = env->GetMethodID(cls, "getPackageName", "()Ljava/lang/String;");
-    jobject pm = env->CallObjectMethod(act, gpm);
-    jstring pn = (jstring)env->CallObjectMethod(act, gpn);
-    jclass pmc = env->GetObjectClass(pm);
-    jmethodID gli = env->GetMethodID(pmc, "getLaunchIntentForPackage", "(Ljava/lang/String;)Landroid/content/Intent;");
-    jobject in = env->CallObjectMethod(pm, gli, pn);
-    if (!in) { std::fprintf(stderr, "psxrecomp: relaunch: no launch intent\n"); return; }
-    jclass ic = env->GetObjectClass(in);
-    jmethodID af = env->GetMethodID(ic, "addFlags", "(I)Landroid/content/Intent;");
-    env->CallObjectMethod(in, af, (jint)(0x10000000 | 0x00008000));   /* NEW_TASK | CLEAR_TASK */
-    jmethodID sa = env->GetMethodID(cls, "startActivity", "(Landroid/content/Intent;)V");
-    env->CallVoidMethod(act, sa, in);
-    std::fprintf(stderr, "psxrecomp: relaunch requested\n");
-}
-#endif
 
 /* Epilogue for netplay admit/pace AFTER all C++ RAII in the present body
  * is destroyed — episode snap load longjmps via psx_netplay_rb_flush_resume and
@@ -17811,77 +17787,57 @@ static void netplay_fold_content_tag(char fp[65], uint32_t tag_value) {
     }
 }
 
-#if defined(__ANDROID__)
-/* Spike D: Argumente aus <externer App-Ordner>/args.txt (eine Zeile, durch
- * Leerzeichen getrennt) und Arbeitsverzeichnis dorthin. */
-#include <unistd.h>
+#if defined(__ANDROID__) && defined(PSX_OPENXR)
 #include <sched.h>
 #include <sys/resource.h>
-#include <string>
-#include <vector>
-#include <sstream>
-#include <fstream>
-static std::vector<std::string> s_android_args;
-static std::vector<char*> s_android_argv;
-static std::string s_android_perf_msg;
-static void psx_android_prepare(int& argc, char**& argv) {
-    const char* dir = SDL_GetAndroidInternalStoragePath();
-    if (!dir) return;
-    if (chdir(dir) != 0) return;
-    {   /* Emulation thread: raise priority and keep it on the fastest cores. */
-        int pr = setpriority(PRIO_PROCESS, 0, -10);
-        long maxf = 0, f[16] = {0};
-        for (int c = 0; c < 16; c++) {
-            char pth[96]; std::snprintf(pth, sizeof pth, "/sys/devices/system/cpu/cpu%d/cpufreq/cpuinfo_max_freq", c);
-            FILE* ff = std::fopen(pth, "r"); if (!ff) continue;
-            if (std::fscanf(ff, "%ld", &f[c]) == 1 && f[c] > maxf) maxf = f[c];
-            std::fclose(ff);
-        }
-        cpu_set_t set; CPU_ZERO(&set); int n = 0;
-        for (int c = 0; c < 16; c++) if (maxf > 0 && f[c] * 100 >= maxf * 70) { CPU_SET(c, &set); n++; }
-        int ar = n ? sched_setaffinity(0, sizeof set, &set) : -1;
-        s_android_perf_msg = "prio=" + std::to_string(pr) + " fastcores=" + std::to_string(n) + " affinity=" + std::to_string(ar) +
-                             " maxkhz=" + std::to_string(maxf);
+/* A headset's system keeps cores for itself: this thread, and those it starts,
+ * stay on the fast ones, and it goes before the others of the app. */
+static void android_fast_cores() {
+    long most = 0, speed[16] = {0};
+    for (int c = 0; c < 16; c++) {
+        std::ifstream f("/sys/devices/system/cpu/cpu" + std::to_string(c) + "/cpufreq/cpuinfo_max_freq");
+        if (f >> speed[c]) most = std::max(most, speed[c]);
     }
-    std::freopen("run.log", "w", stderr);
-    std::freopen("run.log", "a", stdout);
-    setenv("PSX_FRAME_REPORT_MS", "2000", 0);
-    setenv("SDL_AUDIO_DEVICE_SAMPLE_FRAMES", "2048", 0);   /* larger device buffer: fewer underruns */
-    /* Diorama stereo needs per-vertex depth (PGXP). */
-    setenv("PSX_GEOMETRY_CORRECTION", "1", 0); setenv("PSX_PGXP_DEPTH", "0", 0); setenv("PSX_PGXP_COLOR", "1", 0);   /* depth data without the depth test */
-    { /* env.txt: KEY=VALUE per line, for tuning without a rebuild */
-        std::ifstream ef("env.txt"); std::string el;
-        while (ef && std::getline(ef, el)) {
-            size_t eq = el.find('=');
-            if (eq != std::string::npos && el[0] != '#') setenv(el.substr(0, eq).c_str(), el.substr(eq + 1).c_str(), 1);
-        }
-    }
-    setenv("PSX_SUPERSAMPLE", "1.0", 0); setenv("PSX_GL_KEEP_FBO", "1", 0); setenv("PSX_PERSPECTIVE_TEXTURING", "1", 0); setenv("PSX_AA_MODE", "off", 0);
-    std::fprintf(stderr, "psxrecomp: android cwd=%s\n", dir);
-    std::fprintf(stderr, "psxrecomp: android thread %s\n", s_android_perf_msg.c_str());
-    std::ifstream f("args.txt");
-    std::string line;
-    s_android_args.push_back(argc > 0 ? argv[0] : "main");
-    if (f && std::getline(f, line)) {
-        size_t i = 0;   /* tokens separated by blanks, "..." keeps blanks (disc paths) */
-        while (i < line.size()) {
-            while (i < line.size() && (line[i] == ' ' || line[i] == '\t' || line[i] == '\r')) i++;
-            if (i >= line.size()) break;
-            std::string w;
-            if (line[i] == '"') { i++; while (i < line.size() && line[i] != '"') w += line[i++]; if (i < line.size()) i++; }
-            else while (i < line.size() && line[i] != ' ' && line[i] != '\t' && line[i] != '\r') w += line[i++];
-            s_android_args.push_back(w);
-        }
-    }
-    for (auto& a : s_android_args) s_android_argv.push_back(&a[0]);
-    s_android_argv.push_back(nullptr);
-    argc = (int)s_android_args.size();
-    argv = s_android_argv.data();
+    cpu_set_t set;
+    CPU_ZERO(&set);
+    int n = 0;
+    for (int c = 0; c < 16; c++)
+        if (speed[c] > 0 && speed[c] * 100 >= most * 70) { CPU_SET(c, &set); n++; }
+    const int cores = n ? sched_setaffinity(0, sizeof set, &set) : -1;
+    const int first = setpriority(PRIO_PROCESS, 0, -10);
+    std::fprintf(stderr, "psxrecomp: fast cores=%d (%d), priority (%d)\n", n, cores, first);
 }
 #endif
+
+#if defined(__ANDROID__)
+/* An app has no command line and no useful working directory: both come from
+ * its internal folder. args.txt holds one argument per line; run.log takes
+ * what would go to the terminal. */
+static void android_prepare(int& argc, char**& argv) {
+    static std::vector<std::string> args;
+    static std::vector<char*> pointers;
+    const char* dir = SDL_GetAndroidInternalStoragePath();
+    if (!dir || chdir(dir) != 0) return;
+    (void)std::freopen("run.log", "w", stdout);
+    (void)std::freopen("run.log", "a", stderr);
+    std::setvbuf(stdout, nullptr, _IOLBF, 0);
+    args.push_back(std::string(dir) + "/main");   /* exe-relative files live here */
+    std::ifstream file("args.txt");
+    for (std::string line; std::getline(file, line);)
+        if (!line.empty()) args.push_back(line);
+    for (auto& a : args) pointers.push_back(a.data());
+    argc = (int)pointers.size();
+    pointers.push_back(nullptr);
+    argv = pointers.data();
+#if defined(PSX_OPENXR)
+    android_fast_cores();
+#endif
+}
+#endif
+
 int main(int argc, char** argv) {
 #if defined(__ANDROID__)
-    psx_android_prepare(argc, argv);
+    android_prepare(argc, argv);
 #endif
     g_main_argc = argc;
     g_main_argv = argv;

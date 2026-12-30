@@ -415,6 +415,7 @@ set(PSXRECOMP_RUNTIME_SOURCES
     ${PSXRECOMP_ROOT}/runtime/src/hd_texture_auto.cpp
     ${PSXRECOMP_ROOT}/runtime/src/duckstation_texture_pack.cpp
     ${PSXRECOMP_ROOT}/runtime/src/psx_openxr.c
+    ${PSXRECOMP_ROOT}/runtime/src/stereo_depth.c
     ${PSXRECOMP_ROOT}/runtime/src/mod_controller_source.c
     ${PSXRECOMP_ROOT}/runtime/src/pad_external_input.c
     ${PSXRECOMP_ROOT}/runtime/src/host_overlay.c
