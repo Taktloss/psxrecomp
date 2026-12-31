@@ -585,6 +585,42 @@ static void mixed_batch_scene(void) {
             check(mixed==1,"mixed batch: a new picture does not end the batch");
     }
 }
+/* PGXP depth buffer: the depth of a batch is laid down in a pass of its own,
+ * which needs the picture of every run as well. The last picture here has holes
+ * where the first has none; something farther away, drawn later, must still
+ * stay behind the first. */
+static void depth_tri(int x0,int y0,int x1,int y1,int x2,int y2,float z) {
+    gr_set_precise_triangle(1,x0*65536,y0*65536,x1*65536,y1*65536,x2*65536,y2*65536);
+    gr_set_depth_triangle(1,z,z,z);
+}
+static void depth_quad(int x,int y,int w,int h,int u,uint16_t tp,float z) {
+    depth_tri(x,y,x+w,y,x,y+h,z);
+    gr_draw_textured_triangle(x,y,u,0,x+w,y,u+w,0,x,y+h,u,h,0,0,tp);
+    depth_tri(x+w,y,x+w,y+h,x,y+h,z);
+    gr_draw_textured_triangle(x+w,y,u+w,0,x+w,y+h,u+w,h,x,y+h,u,h,0,0,tp);
+}
+static void depth_batch_draw(int alone) {
+    state();gr_fill_rect(0,0,32,32,0);
+    depth_quad(0,0,4,4,0,texture_page,2000.0f);
+    if(alone) flush_tex_batch();
+    depth_quad(8,0,8,3,0,12u|(2u<<7),2000.0f);
+    flush_tex_batch();
+    depth_tri(0,0,32,0,0,32,5000.0f);
+    gr_draw_flat_triangle(0,0,32,0,0,32,0x03e0);
+    capture();
+}
+static void depth_batch_scene(void) {
+    static uint8_t alone[64*64*4];
+    uint64_t before[9],after[9];
+    gl_renderer_set_pgxp_depth(1);
+    depth_batch_draw(1);memcpy(alone,pixels,sizeof(alone));
+    check(sample(1,1)[1]<20,"depth batch: the near picture hides the far triangle");
+    check(sample(20,20)[1]>200,"depth batch: the far triangle is drawn");
+    gl_renderer_batch_diag(before);depth_batch_draw(0);gl_renderer_batch_diag(after);
+    check(after[0]-before[0]==1,"depth batch: both pictures share a batch");
+    check(!memcmp(alone,pixels,sizeof(alone)),"depth batch: same pixels as one by one");
+    gl_renderer_set_pgxp_depth(0);
+}
 
 static void cache_pressure_scene(const char* root) {
     uint16_t pressure_words[16]; for(int i=0;i<16;++i) pressure_words[i]=0x1234;
@@ -937,6 +973,7 @@ int main(int argc,char** argv) {
     composition_scene(argv[1]);state();wait_ready(0);wait_ready(1);
     many_compositions_scene();state();gr_vram_transfer_in(512,0,4,4,source_words);wait_ready(0);wait_ready(1);
     mixed_batch_scene();state();gr_vram_transfer_in(512,0,4,4,source_words);wait_ready(0);wait_ready(1);
+    depth_batch_scene();state();
     cache_pressure_scene(argv[1]);
 
     /* A queued draw must consume its source before a later source overwrite.

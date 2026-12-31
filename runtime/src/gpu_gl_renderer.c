@@ -2960,7 +2960,11 @@ static void depth_apply_ex(int mode, int tex) {
 }
 /* After the colour pass of mode 1: the depth-only pass (n vertices of the
  * bound buffer), then back to the default state. */
-static void depth_restore_ex(int mode, int tex, int n) {
+struct HdRun;
+static void tex_draw_runs(int nverts, const struct HdRun *run, int run_n);
+/* run: the batch's replacement textures. The shader leaves out the holes of
+ * the texture that is bound, so each run needs its own here as well. */
+static void depth_restore_ex(int mode, int tex, int n, const struct HdRun *run, int run_n) {
     if (mode == 0) return;
     if (mode == 1) {
         p_glUniform1f(tex ? s_tex_uZbias : s_geo_uZbias, 0.0f);
@@ -2968,8 +2972,12 @@ static void depth_restore_ex(int mode, int tex, int n) {
         glDisable(GL_STENCIL_TEST); glDisable(GL_BLEND);
         glColorMask(GL_FALSE, GL_FALSE, GL_FALSE, GL_FALSE);
         glDepthMask(GL_TRUE);
-        if (tex) p_glUniform1i(s_uSemipass, 0);
-        glDrawArrays(GL_TRIANGLES, 0, n);
+        if (tex) {
+            p_glUniform1i(s_uSemipass, 0);
+            tex_draw_runs(n, run, run_n);
+        } else {
+            glDrawArrays(GL_TRIANGLES, 0, n);
+        }
         glColorMask(GL_TRUE, GL_TRUE, GL_TRUE, GL_TRUE);
         if (st) glEnable(GL_STENCIL_TEST);
         if (bl) glEnable(GL_BLEND);
@@ -4042,7 +4050,7 @@ static GLuint s_tb_bank_tex;
  * replacement pictures has one texture per letter, and a full flush for each
  * letter (upload, program, blend and surface state) held a mobile GPU's page
  * of text to 14 frames/s. */
-typedef struct { int first; GLuint tex; } HdRun;   /* tex 0: none needed so far */
+typedef struct HdRun { int first; GLuint tex; } HdRun;   /* tex 0: none needed so far */
 #define HD_RUNS_MAX (TEXBATCH_MAXV / 3)
 static HdRun  s_tb_run[HD_RUNS_MAX];
 static int    s_tb_run_n = 0;
@@ -4634,7 +4642,7 @@ static void hiw_replay_wide(void) {
             depth_apply_ex(c->depth, 1);
             tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, -1,
                                s_hq_run + c->run_first, c->run_n);
-            depth_restore_ex(c->depth, 1, c->vcount);
+            depth_restore_ex(c->depth, 1, c->vcount, s_hq_run + c->run_first, c->run_n);
         } else {
             if (cur != HQ_GEO) {
                 p_glUseProgram(s_geo_prog);
@@ -4651,7 +4659,7 @@ static void hiw_replay_wide(void) {
                            s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
             depth_apply_ex(c->depth, 0);
             BCLS_DRAW(c->semi, c->depth, c->mask, c->check, -1, glDrawArrays(GL_TRIANGLES, 0, c->vcount));
-            depth_restore_ex(c->depth, 0, c->vcount);
+            depth_restore_ex(c->depth, 0, c->vcount, NULL, 0);
         }
     }
     if (!any) return;
@@ -4719,7 +4727,7 @@ static void hiw_flush_queue(void) {
                 depth_apply_ex(c->depth, 1);
                 tex_draw_passes_ex(c->vcount, c->semi, c->mask, c->check, 0, -1,
                                s_hq_run + c->run_first, c->run_n);
-                depth_restore_ex(c->depth, 1, c->vcount);
+                depth_restore_ex(c->depth, 1, c->vcount, s_hq_run + c->run_first, c->run_n);
             } else {
                 if (cur != HQ_GEO) {
                     p_glUseProgram(s_geo_prog);
@@ -4733,7 +4741,7 @@ static void hiw_flush_queue(void) {
                                s_hq_v + c->vfirst, PSXGL_STREAM_DRAW);
                 depth_apply_ex(c->depth, 0);
                 BCLS_DRAW(c->semi, c->depth, c->mask, c->check, -1, glDrawArrays(GL_TRIANGLES, 0, c->vcount));
-                depth_restore_ex(c->depth, 0, c->vcount);
+                depth_restore_ex(c->depth, 0, c->vcount, NULL, 0);
             }
         }
     }
@@ -4782,7 +4790,7 @@ static void flush_tex_batch_impl(void) {
 
     depth_apply_ex(dmode, 1);
     tex_batch_draw_passes(nverts, semi);
-    depth_restore_ex(dmode, 1, nverts);
+    depth_restore_ex(dmode, 1, nverts, s_tb_run, s_tb_run_n);
 
     /* Native-wide mirror — skipped for a batch fully inside the 4:3 frame (its
      * centre content comes from the present-time canonical blit; nothing to add
@@ -4811,7 +4819,7 @@ static void flush_tex_batch_impl(void) {
         wide_set_bd_scale(s_tex_uXscale, s_tex_uXcenter);
         depth_apply_ex(dmode, 1);
         if (s_ws_ablate != 2) tex_batch_draw_passes(nverts, semi);
-        depth_restore_ex(dmode, 1, nverts);
+        depth_restore_ex(dmode, 1, nverts, s_tb_run, s_tb_run_n);
         wide_clear_bd_scale(s_tex_uXscale, s_tex_uXcenter);
         wide_target_end(s_tex_uXoff, s_tex_uXhalf);
         gl_perf_mirror_end();
@@ -4923,7 +4931,7 @@ static void flush_flat_batch_impl(void) {
     depth_apply_ex(dmode, 0);
     BCLS_DRAW(semi, dmode, mask, s_mask_check, b3d, if (nl) flat_batch_draw_hr_lines(nverts, nl);
                        else glDrawArrays(fmode, 0, nverts));
-    depth_restore_ex(dmode, 0, nverts);
+    depth_restore_ex(dmode, 0, nverts, NULL, 0);
     int mirror = g_wide_cur && !s_wide_suppress && s_ws_ablate != 1 &&
                  !(!g_ws_bd_stretch_on && mirror_flat_batch_center_only(nverts));
     if (mirror) {
@@ -4944,7 +4952,7 @@ static void flush_flat_batch_impl(void) {
         wide_set_bd_scale(s_geo_uXscale, s_geo_uXcenter);
         depth_apply_ex(dmode, 0);
         if (s_ws_ablate != 2) BCLS_DRAW(semi, dmode, mask, s_mask_check, b3d, glDrawArrays(fmode, 0, nverts));
-        depth_restore_ex(dmode, 0, nverts);
+        depth_restore_ex(dmode, 0, nverts, NULL, 0);
         wide_clear_bd_scale(s_geo_uXscale, s_geo_uXcenter);
         wide_target_end(s_geo_uXoff, s_geo_uXhalf);
         gl_perf_mirror_end();
